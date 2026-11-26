@@ -3,7 +3,7 @@ import Network
 import Combine
 
 @MainActor
-final class LANDiscovery: ObservableObject {
+final class LANDiscovery: NSObject, ObservableObject {
     @Published private(set) var hosts: [DiscoveredHost] = []
     var onHostDiscovered: ((DiscoveredHost) -> Void)?
 
