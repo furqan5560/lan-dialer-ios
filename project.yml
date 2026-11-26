@@ -18,6 +18,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: YES
     info:
+      path: Info.plist
       properties:
         NSLocalNetworkUsageDescription: "Discover your Android phone and relay calls over your local hotspot."
         NSBonjourServices:
