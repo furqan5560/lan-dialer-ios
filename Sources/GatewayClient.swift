@@ -18,6 +18,11 @@ final class GatewayClient: ObservableObject {
     @Published private(set) var incomingCall: IncomingCall?
     @Published private(set) var ringStatus: RingStatus?
     @Published private(set) var missedCalls: [MissedCallRecord] = []
+    @Published private(set) var rxPackets = 0
+    @Published private(set) var txPackets = 0
+    @Published private(set) var audioStatus = "Audio idle"
+    @Published private(set) var isClientMuted = false
+    @Published private(set) var speakerEnabled = true
 
     var onOtpReceived: ((OtpReceived) -> Void)?
 
@@ -35,6 +40,14 @@ final class GatewayClient: ObservableObject {
     private let audioBridge = UDPCallAudioBridge()
 
     init() {
+        audioBridge.onDiagnostics = { [weak self] rxPackets, txPackets, audioStatus in
+            Task { @MainActor in
+                guard let self else { return }
+                self.rxPackets = rxPackets
+                self.txPackets = txPackets
+                self.audioStatus = audioStatus
+            }
+        }
         audioBridge.startListener { [weak self] port in
             Task { @MainActor in
                 guard let self else { return }
@@ -81,8 +94,13 @@ final class GatewayClient: ObservableObject {
     func reject(callId: String) { send(Reject(callId: callId), type: "reject") }
     func hangup(callId: String) { send(Hangup(callId: callId), type: "hangup") }
     func setClientMute(_ muted: Bool) {
+        isClientMuted = muted
         audioBridge.setMuted(muted)
         send(SetClientMute(muted: muted), type: "set_client_mute")
+    }
+    func setSpeakerEnabled(_ enabled: Bool) {
+        speakerEnabled = enabled
+        audioBridge.setSpeakerEnabled(enabled)
     }
     func cancelRing(callId: String, reason: String) {
         send(CancelRing(callId: callId, reason: reason), type: "cancel_ring")

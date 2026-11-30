@@ -10,6 +10,7 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var otps: [OtpReceived] = []
     @Published var dialedNumber = ""
+    @Published private(set) var activeCallNumber: String?
     @Published var selectedSimSlot = 1
     @Published var manualHost: String
     @Published var manualPort: String
@@ -64,6 +65,7 @@ final class AppModel: ObservableObject {
 
     func placeCall() {
         guard !dialedNumber.isEmpty else { return }
+        activeCallNumber = dialedNumber
         let subscriptionId = gateway.hostStatus?.sims.first {
             $0.slotIndex == selectedSimSlot - 1
         }?.subscriptionId

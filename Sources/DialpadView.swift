@@ -18,10 +18,6 @@ struct DialpadView: View {
                     numberEntry
                     keypad
                     callButton
-
-                    if let call = gateway.callState, call.state != .idle, call.state != .ended {
-                        CallOverlay(call: call, incomingCall: gateway.incomingCall, gateway: gateway)
-                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal)
@@ -31,8 +27,26 @@ struct DialpadView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Color.clear.frame(height: 16)
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { isCallScreenPresented },
+                set: { _ in }
+            )) {
+                if let call = gateway.callState {
+                    InCallScreen(
+                        call: call,
+                        incomingCall: gateway.incomingCall,
+                        outgoingNumber: model.activeCallNumber,
+                        gateway: gateway
+                    )
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+
+    private var isCallScreenPresented: Bool {
+        guard let state = gateway.callState?.state else { return false }
+        return state == .dialing || state == .ringing || state == .active
     }
 
     private var simSelector: some View {
@@ -150,42 +164,86 @@ private struct ConnectionPill: View {
     }
 }
 
-private struct CallOverlay: View {
+private struct InCallScreen: View {
     let call: CallState
     let incomingCall: IncomingCall?
+    let outgoingNumber: String?
     @ObservedObject var gateway: GatewayClient
 
     var body: some View {
         let details = incomingCall?.callId == call.callId ? incomingCall : nil
-        VStack(spacing: 12) {
-            Text(details?.displayName ?? details?.number ?? "Call")
-                .font(.headline)
+        VStack(spacing: 24) {
+            Spacer()
+            Text(call.state.rawValue)
+                .font(.title2.weight(.semibold))
+            Text(details?.displayName ?? details?.number ?? outgoingNumber ?? (call.state == .ringing ? "Incoming call" : "Call"))
+                .font(.largeTitle.weight(.medium))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
             if let number = details?.number, details?.displayName != nil {
-                Text(number).font(.subheadline).foregroundStyle(.secondary)
+                Text(number).font(.title3).foregroundStyle(.secondary)
             }
-            Text(call.state.rawValue).font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                if call.state == .ringing {
-                    actionButton("Answer", color: .green) { gateway.answer(callId: call.callId) }
-                    actionButton("Reject", color: .red) { gateway.reject(callId: call.callId) }
-                } else {
-                    actionButton("Hang up", color: .red) { gateway.hangup(callId: call.callId) }
+
+            Text("RX: \(gateway.rxPackets) · TX: \(gateway.txPackets) · \(gateway.audioStatus)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .frame(maxWidth: .infinity)
+
+            Spacer()
+            if call.state == .ringing {
+                HStack(spacing: 18) {
+                    actionButton("Answer", systemImage: "phone.fill", color: .green) {
+                        gateway.answer(callId: call.callId)
+                    }
+                    actionButton("Reject", systemImage: "phone.down.fill", color: .red) {
+                        gateway.reject(callId: call.callId)
+                    }
+                }
+            } else {
+                HStack(spacing: 16) {
+                    actionButton(
+                        gateway.isClientMuted ? "Unmute" : "Mute",
+                        systemImage: gateway.isClientMuted ? "mic.slash.fill" : "mic.fill",
+                        color: gateway.isClientMuted ? .orange : .gray
+                    ) {
+                        gateway.setClientMute(!gateway.isClientMuted)
+                    }
+                    actionButton(
+                        gateway.speakerEnabled ? "Speaker" : "Earpiece",
+                        systemImage: gateway.speakerEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                        color: gateway.speakerEnabled ? .blue : .gray
+                    ) {
+                        gateway.setSpeakerEnabled(!gateway.speakerEnabled)
+                    }
+                }
+                actionButton("Hang Up", systemImage: "phone.down.fill", color: .red) {
+                    gateway.hangup(callId: call.callId)
                 }
             }
+            Spacer(minLength: 12)
         }
-        .frame(maxWidth: .infinity)
-        .padding()
-        .background(Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
     }
 
-    private func actionButton(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(color)
-            .foregroundStyle(.white)
-            .clipShape(Capsule())
+    private func actionButton(
+        _ title: String,
+        systemImage: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(color)
+                .foregroundStyle(.white)
+                .clipShape(Capsule())
+        }
     }
 }

@@ -20,7 +20,6 @@ private enum AudioPacketCodec {
     static func decode(_ data: Data) -> DecodedAudioPacket? {
         guard data.count == packetSize,
               readUInt16(data, at: 0) == magic,
-              data[3] == 0,
               data[2] == 1 || data[2] == 2 else {
             return nil
         }
@@ -125,6 +124,11 @@ final class UDPCallAudioBridge {
     private var permissionRequestPending = false
     private var muted = false
     private var sequence: UInt32 = 0
+    private var rxPackets = 0
+    private var txPackets = 0
+    private var audioStatus = "Audio idle"
+
+    var onDiagnostics: ((Int, Int, String) -> Void)?
 
     func startListener(onPortReady: @escaping (UInt16) -> Void) {
         queue.async {
@@ -235,6 +239,17 @@ final class UDPCallAudioBridge {
         queue.async { self.muted = muted }
     }
 
+    func setSpeakerEnabled(_ enabled: Bool) {
+        queue.async {
+            do {
+                try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
+            } catch {
+                self.audioStatus = error.localizedDescription
+                self.publishDiagnostics()
+            }
+        }
+    }
+
     private func receiveDatagram() {
         guard socketFD >= 0 else { return }
         var buffer = [UInt8](repeating: 0, count: 2_048)
@@ -255,6 +270,8 @@ final class UDPCallAudioBridge {
         }
         let data = Data(buffer.prefix(receivedCount))
         guard let packet = AudioPacketCodec.decode(data), packet.direction == 1 else { return }
+        rxPackets += 1
+        publishDiagnostics()
         applyResolvedIPv6Scope(to: &sender)
         downlinkPeerAddress = UDPPeerAddress(storage: sender, length: senderLength)
         playDownlink(packet.payload)
@@ -280,22 +297,23 @@ final class UDPCallAudioBridge {
     private func playDownlink(_ payload: Data) {
         guard callAudioRequested, let player,
               let format = AVAudioFormat(
-                commonFormat: .pcmFormatInt16,
-                sampleRate: 16_000,
-                channels: 1,
-                interleaved: true
+                standardFormatWithSampleRate: 16_000,
+                channels: 1
               ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
-              let samples = buffer.int16ChannelData?.pointee else {
+              let samples = buffer.floatChannelData?.pointee else {
             return
         }
 
         for index in 0..<320 {
             let offset = index * 2
-            let value = UInt16(payload[offset]) | (UInt16(payload[offset + 1]) << 8)
-            samples[index] = Int16(bitPattern: value)
+            let raw = UInt16(payload[offset]) | (UInt16(payload[offset + 1]) << 8)
+            samples[index] = Float(Int16(bitPattern: raw)) / 32_768.0
         }
         buffer.frameLength = 320
         player.scheduleBuffer(buffer)
+        if !player.isPlaying {
+            player.play()
+        }
     }
 
     private func enqueueUplink(_ payload: Data) {
@@ -317,22 +335,38 @@ final class UDPCallAudioBridge {
                     }
                 }
             }
-            if sentCount != packet.count {
-                print("UDP audio send failed: \(String(cString: strerror(errno)))")
+            if sentCount == packet.count {
+                self.txPackets += 1
+                self.publishDiagnostics()
+            } else {
+                self.audioStatus = "UDP audio send failed: \(String(cString: strerror(errno)))"
+                self.publishDiagnostics()
             }
+        }
+    }
+
+    private func publishDiagnostics() {
+        let rxPackets = self.rxPackets
+        let txPackets = self.txPackets
+        let audioStatus = self.audioStatus
+        DispatchQueue.main.async { [weak self] in
+            self?.onDiagnostics?(rxPackets, txPackets, audioStatus)
         }
     }
 
     private func startAudioOnQueue() {
         guard callAudioRequested, engine == nil, !permissionRequestPending else { return }
         permissionRequestPending = true
+        audioStatus = "Requesting microphone"
+        publishDiagnostics()
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard let self else { return }
             self.queue.async {
                 self.permissionRequestPending = false
                 guard self.callAudioRequested else { return }
                 guard granted else {
-                    print("Microphone permission was denied")
+                    self.audioStatus = "Mic denied"
+                    self.publishDiagnostics()
                     return
                 }
                 self.configureAndStartAudio()
@@ -349,7 +383,6 @@ final class UDPCallAudioBridge {
             try session.setActive(true)
 
             let input = engine.inputNode
-            try? input.setVoiceProcessingEnabled(true)
             let inputFormat = input.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0 else {
                 throw AudioBridgeError.invalidInputFormat
@@ -357,10 +390,8 @@ final class UDPCallAudioBridge {
             guard let frameConverter = PCM16FrameConverter(inputFormat: inputFormat, onFrame: { [weak self] frame in
                 self?.enqueueUplink(frame)
             }), let playbackFormat = AVAudioFormat(
-                commonFormat: .pcmFormatInt16,
-                sampleRate: 16_000,
-                channels: 1,
-                interleaved: true
+                standardFormatWithSampleRate: 16_000,
+                channels: 1
             ) else {
                 throw AudioBridgeError.converterUnavailable
             }
@@ -371,25 +402,31 @@ final class UDPCallAudioBridge {
                 frameConverter.consume(buffer)
             }
             try engine.start()
-            player.play()
             self.engine = engine
             self.player = player
+            audioStatus = "Audio active"
+            publishDiagnostics()
         } catch {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            audioStatus = error.localizedDescription
+            publishDiagnostics()
             print("Unable to start call audio: \(error)")
         }
     }
 
     private func stopAudioOnQueue() {
-        guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        player?.stop()
-        engine.stop()
-        self.player = nil
-        self.engine = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            player?.stop()
+            engine.stop()
+            self.player = nil
+            self.engine = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        audioStatus = "Audio inactive"
+        publishDiagnostics()
     }
 }
 
