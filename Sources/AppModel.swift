@@ -64,7 +64,10 @@ final class AppModel: ObservableObject {
 
     func placeCall() {
         guard !dialedNumber.isEmpty else { return }
-        gateway.dial(number: dialedNumber, simSlot: selectedSimSlot)
+        let subscriptionId = gateway.hostStatus?.sims.first {
+            $0.slotIndex == selectedSimSlot - 1
+        }?.subscriptionId
+        gateway.dial(number: dialedNumber, subscriptionId: subscriptionId)
     }
 
     func copy(_ otp: OtpReceived) {

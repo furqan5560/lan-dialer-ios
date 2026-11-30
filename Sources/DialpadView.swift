@@ -6,53 +6,59 @@ struct DialpadView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                ConnectionPill(gateway: gateway)
+            ScrollView {
+                VStack(spacing: 18) {
+                    Text("LANDialer")
+                        .font(.title2.weight(.bold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ConnectionPill(gateway: gateway)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                simSelector
-                numberEntry
-                keypad
-                callButton
+                    simSelector
+                    numberEntry
+                    keypad
+                    callButton
 
-                if let call = gateway.callState, call.state != .idle, call.state != .ended {
-                    CallOverlay(call: call, gateway: gateway)
+                    if let call = gateway.callState, call.state != .idle, call.state != .ended {
+                        CallOverlay(call: call, incomingCall: gateway.incomingCall, gateway: gateway)
+                    }
                 }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
             }
-            .padding()
-            .navigationTitle("LANDialer")
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: 16)
+            }
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
     private var simSelector: some View {
-        let sims = gateway.hostStatus?.activeSims ?? []
+        let sims = gateway.hostStatus?.sims ?? []
         return HStack(spacing: 10) {
-            if sims.isEmpty {
-                ForEach(1...2, id: \.self) { slot in
-                    simChip(slot: slot, title: "SIM \(slot)", enabled: false)
-                }
-            } else {
-                ForEach(sims) { sim in
-                    simChip(
-                        slot: sim.simSlot,
-                        title: sim.label.isEmpty ? "SIM \(sim.simSlot)" : sim.label,
-                        enabled: true
-                    )
-                }
+            ForEach(1...2, id: \.self) { slot in
+                let sim = sims.first { $0.slotIndex == slot - 1 }
+                simChip(
+                    slot: slot,
+                    title: sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)",
+                    carrierName: sim?.carrierName,
+                    enabled: sim != nil
+                )
             }
         }
     }
 
-    private func simChip(slot: Int, title: String, enabled: Bool) -> some View {
+    private func simChip(slot: Int, title: String, carrierName: String?, enabled: Bool) -> some View {
         Button {
             model.selectedSimSlot = slot
         } label: {
             VStack(spacing: 2) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
-                if let sim = gateway.hostStatus?.activeSims.first(where: { $0.simSlot == slot }),
-                   !sim.carrierName.isEmpty {
-                    Text(sim.carrierName).font(.caption2)
+                if let carrierName, !carrierName.isEmpty {
+                    Text(carrierName).font(.caption2)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -146,22 +152,24 @@ private struct ConnectionPill: View {
 
 private struct CallOverlay: View {
     let call: CallState
+    let incomingCall: IncomingCall?
     @ObservedObject var gateway: GatewayClient
 
     var body: some View {
+        let details = incomingCall?.callId == call.callId ? incomingCall : nil
         VStack(spacing: 12) {
-            Text(call.callerName ?? call.callerNumber ?? "Call")
+            Text(details?.displayName ?? details?.number ?? "Call")
                 .font(.headline)
-            if let number = call.callerNumber, call.callerName != nil {
+            if let number = details?.number, details?.displayName != nil {
                 Text(number).font(.subheadline).foregroundStyle(.secondary)
             }
             Text(call.state.rawValue).font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 12) {
                 if call.state == .ringing {
-                    actionButton("Answer", color: .green, action: gateway.answer)
-                    actionButton("Reject", color: .red, action: gateway.reject)
+                    actionButton("Answer", color: .green) { gateway.answer(callId: call.callId) }
+                    actionButton("Reject", color: .red) { gateway.reject(callId: call.callId) }
                 } else {
-                    actionButton("Hang up", color: .red, action: gateway.hangup)
+                    actionButton("Hang up", color: .red) { gateway.hangup(callId: call.callId) }
                 }
             }
         }

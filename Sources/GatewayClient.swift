@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 enum ConnectionPhase: Equatable {
     case searching
@@ -14,6 +15,9 @@ final class GatewayClient: ObservableObject {
     @Published private(set) var endpoint: String?
     @Published private(set) var hostStatus: HostStatus?
     @Published private(set) var callState: CallState?
+    @Published private(set) var incomingCall: IncomingCall?
+    @Published private(set) var ringStatus: RingStatus?
+    @Published private(set) var missedCalls: [MissedCallRecord] = []
 
     var onOtpReceived: ((OtpReceived) -> Void)?
 
@@ -50,13 +54,20 @@ final class GatewayClient: ObservableObject {
         connect(host: targetHost, port: targetPort)
     }
 
-    func dial(number: String, simSlot: Int) {
-        send(Dial(number: number, simSlot: simSlot), type: "dial")
+    func dial(number: String, subscriptionId: Int?) {
+        send(Dial(number: number, subscriptionId: subscriptionId), type: "dial")
     }
 
-    func answer() { send(Answer(), type: "answer") }
-    func reject() { send(Reject(), type: "reject") }
-    func hangup() { send(Hangup(), type: "hangup") }
+    func answer(callId: String) { send(Answer(callId: callId), type: "answer") }
+    func reject(callId: String) { send(Reject(callId: callId), type: "reject") }
+    func hangup(callId: String) { send(Hangup(callId: callId), type: "hangup") }
+    func setClientMute(_ muted: Bool) { send(SetClientMute(muted: muted), type: "set_client_mute") }
+    func cancelRing(callId: String, reason: String) {
+        send(CancelRing(callId: callId, reason: reason), type: "cancel_ring")
+    }
+    func acknowledgeMissedCalls(ids: [String]) {
+        send(AckMissedCalls(ids: ids), type: "ack_missed_calls")
+    }
 
     private func openSocket() {
         guard let targetHost else {
@@ -82,7 +93,7 @@ final class GatewayClient: ObservableObject {
         socket = newSocket
         newSocket.resume()
         phase = .connected
-        send(Hello(), type: "hello")
+        send(Hello(deviceName: UIDevice.current.name, protocolVersion: 1, udpPort: nil), type: "hello")
 
         receiveTask = Task { [weak self, weak newSocket] in
             guard let self, let newSocket else { return }
@@ -129,7 +140,7 @@ final class GatewayClient: ObservableObject {
                 @unknown default:
                     continue
                 }
-                try handle(data)
+                handle(data)
             }
         } catch {
             guard generation == self.generation, !Task.isCancelled else { return }
@@ -138,26 +149,41 @@ final class GatewayClient: ObservableObject {
         }
     }
 
-    private func handle(_ data: Data) throws {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    private func handle(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = object["type"] as? String else {
-            throw GatewayEncodingError.missingMessageType
+            print("Ignoring gateway message without a valid type")
+            return
         }
 
         let decoder = JSONDecoder()
-        switch type {
-        case "host_status":
-            hostStatus = try decoder.decode(HostStatus.self, from: data)
-        case "pong":
-            _ = try decoder.decode(Pong.self, from: data)
-        case "call_state":
-            callState = try decoder.decode(CallState.self, from: data)
-        case "otp_received":
-            onOtpReceived?(try decoder.decode(OtpReceived.self, from: data))
-        case "hello":
-            break
-        default:
-            print("Ignoring unknown gateway message type: \(type)")
+        do {
+            switch type {
+            case "host_status":
+                hostStatus = try decoder.decode(HostStatus.self, from: data)
+            case "pong":
+                _ = try decoder.decode(Pong.self, from: data)
+            case "incoming_call":
+                let call = try decoder.decode(IncomingCall.self, from: data)
+                incomingCall = call
+                if let state = CallPhase(rawValue: call.state) {
+                    callState = CallState(callId: call.callId, state: state)
+                }
+            case "ring_status":
+                ringStatus = try decoder.decode(RingStatus.self, from: data)
+            case "call_state":
+                callState = try decoder.decode(CallState.self, from: data)
+            case "missed_calls_sync":
+                missedCalls = try decoder.decode(MissedCallsSync.self, from: data).calls
+            case "otp_received":
+                onOtpReceived?(try decoder.decode(OtpReceived.self, from: data))
+            case "hello":
+                break
+            default:
+                print("Ignoring unknown gateway message type: \(type)")
+            }
+        } catch {
+            print("Ignoring malformed gateway message '\(type)': \(error)")
         }
     }
 
@@ -166,7 +192,7 @@ final class GatewayClient: ObservableObject {
             do {
                 try await Task.sleep(for: .seconds(25))
                 guard generation == self.generation else { return }
-                send(Ping(timestampMs: Int64(Date().timeIntervalSince1970 * 1_000)), type: "ping")
+                send(Ping(ts: Int64(Date().timeIntervalSince1970 * 1_000)), type: "ping")
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     socket.sendPing { error in
                         if let error {
@@ -212,5 +238,4 @@ final class GatewayClient: ObservableObject {
 
 private enum GatewayEncodingError: Error {
     case invalidPayload
-    case missingMessageType
 }

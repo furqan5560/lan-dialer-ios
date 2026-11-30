@@ -1,28 +1,46 @@
 import Foundation
 
 struct Hello: Codable {
-    var client: String = "LANDialer"
-    var version: Int = 1
+    var deviceName: String
+    var protocolVersion: Int
+    var udpPort: Int?
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(deviceName, forKey: .deviceName)
+        try container.encode(protocolVersion, forKey: .protocolVersion)
+        if let udpPort {
+            try container.encode(udpPort, forKey: .udpPort)
+        } else {
+            try container.encodeNil(forKey: .udpPort)
+        }
+    }
 }
 
 struct SimInfo: Codable, Identifiable, Hashable {
-    var simSlot: Int
-    var label: String
+    var subscriptionId: Int
+    var slotIndex: Int
+    var displayName: String
     var carrierName: String
+    var isDefaultVoice: Bool
 
-    var id: Int { simSlot }
+    var id: Int { slotIndex }
 }
 
 struct HostStatus: Codable {
-    var activeSims: [SimInfo]
+    var batteryPct: Int
+    var isCharging: Bool
+    var signalLevel: Int
+    var operatorName: String
+    var sims: [SimInfo]
 }
 
 struct Ping: Codable {
-    var timestampMs: Int64
+    var ts: Int64
 }
 
 struct Pong: Codable {
-    var timestampMs: Int64?
+    var ts: Int64
 }
 
 enum CallPhase: String, Codable {
@@ -34,22 +52,78 @@ enum CallPhase: String, Codable {
 }
 
 struct CallState: Codable {
+    var callId: String
     var state: CallPhase
-    var callerNumber: String?
-    var callerName: String?
+}
+
+struct IncomingCall: Codable {
+    var callId: String
+    var number: String
+    var displayName: String?
     var simSlot: Int?
+    var simLabel: String?
+    var ringTarget: String
+    var state: String
+}
+
+struct RingStatus: Codable {
+    var callId: String
+    var ringTarget: String
+    var state: String
+}
+
+struct MissedCallRecord: Codable, Identifiable {
+    var id: String
+    var number: String
+    var displayName: String?
+    var timestampMs: Int64
+    var simSlot: Int?
+    var simLabel: String?
+}
+
+struct MissedCallsSync: Codable {
+    var calls: [MissedCallRecord]
+}
+
+struct AckMissedCalls: Codable {
+    var ids: [String]
 }
 
 struct Dial: Codable {
     var number: String
-    var simSlot: Int
+    var subscriptionId: Int?
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(number, forKey: .number)
+        if let subscriptionId {
+            try container.encode(subscriptionId, forKey: .subscriptionId)
+        } else {
+            try container.encodeNil(forKey: .subscriptionId)
+        }
+    }
 }
 
-struct Answer: Codable {}
+struct Answer: Codable {
+    var callId: String
+}
 
-struct Reject: Codable {}
+struct Reject: Codable {
+    var callId: String
+}
 
-struct Hangup: Codable {}
+struct Hangup: Codable {
+    var callId: String
+}
+
+struct SetClientMute: Codable {
+    var muted: Bool
+}
+
+struct CancelRing: Codable {
+    var callId: String
+    var reason: String
+}
 
 struct OtpReceived: Codable, Identifiable {
     var id: String
