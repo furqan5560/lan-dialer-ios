@@ -3,7 +3,9 @@
 LANDialer is a SwiftUI companion for the Android LAN Dialer gateway. It discovers
 `_landialer._tcp` services on the local network or connects to a manually entered
 host and port. OTPs are shown in the app and delivered as local notifications;
-the app does not use APNs or PushKit.
+the app does not use APNs or PushKit. The audio/VoIP background declarations
+support active call audio; without PushKit, they do not wake the app to deliver
+incoming calls while it is suspended.
 
 ## Unsigned iOS build
 
@@ -19,5 +21,19 @@ brew install xcodegen
 xcodegen generate
 xcodebuild -project LANDialer.xcodeproj -scheme LANDialer \
   -configuration Release -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+mkdir -p build/package/Payload
+cp -R build/Release-iphoneos/LANDialer.app build/package/Payload/LANDialer.app
+(cd build/package && zip -r "$PWD/../../LANDialer-unsigned.ipa" Payload)
 ```
+
+This creates `LANDialer-unsigned.ipa` for a sideloading signer such as SideStore.
+The package is unsigned and is not installable directly on a device; use the
+sideloading workflow to sign and install it. No Android installation step is
+needed.
+
+The client requests Contacts access only when the Contacts tab is opened. Its
+ringtone choices are generated locally and saved in `UserDefaults`; the selected
+tone plays during an incoming gateway call and stops when the call state changes.

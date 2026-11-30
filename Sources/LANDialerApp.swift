@@ -6,7 +6,7 @@ struct LANDialerApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MainTabView()
+            MainTabView(gateway: model.gateway)
                 .environmentObject(model)
         }
     }

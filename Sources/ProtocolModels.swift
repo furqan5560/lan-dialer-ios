@@ -81,6 +81,18 @@ struct MissedCallRecord: Codable, Identifiable {
     var simLabel: String?
 }
 
+struct RecentCallRecord: Codable, Identifiable {
+    var callId: String
+    var number: String
+    var displayName: String?
+    var timestampMs: Int64
+    var missed: Bool
+    var simSlot: Int?
+    var simLabel: String?
+
+    var id: String { callId }
+}
+
 struct MissedCallsSync: Codable {
     var calls: [MissedCallRecord]
 }

@@ -3,9 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Discover your Android phone and relay calls over your local hotspot.</string>
+	<string>Find and connect to your LAN Dialer gateway on the local network to relay calls and verification codes.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Use the microphone for voice relay during calls.</string>
+	<string>Use the microphone to send your voice to the connected LAN Dialer gateway during calls.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Browse contact names and phone numbers so you can choose a person to call through the connected gateway.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_landialer._tcp</string>

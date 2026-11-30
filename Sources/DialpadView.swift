@@ -1,121 +1,164 @@
 import SwiftUI
+import UIKit
 
 struct DialpadView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var gateway: GatewayClient
+    @ObservedObject var discovery: LANDiscovery
+    let onOpenSettings: () -> Void
+
+    private let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]]
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    Text("LANDialer")
-                        .font(.title2.weight(.bold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ConnectionPill(gateway: gateway)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    simSelector
-                    numberEntry
-                    keypad
-                    callButton
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal)
-                .padding(.top, 12)
-                .padding(.bottom, 20)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                Color.clear.frame(height: 16)
-            }
-            .fullScreenCover(isPresented: Binding(
-                get: { isCallScreenPresented },
-                set: { _ in }
-            )) {
-                if let call = gateway.callState {
-                    InCallScreen(
-                        call: call,
-                        incomingCall: gateway.incomingCall,
-                        outgoingNumber: model.activeCallNumber,
-                        gateway: gateway
-                    )
-                }
-            }
-            .toolbar(.hidden, for: .navigationBar)
+        VStack(spacing: 10) {
+            connectionBar
+            simSelector
+            numberEntry
+            keypad
+            callButton
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            LinearGradient(
+                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
         }
     }
 
-    private var isCallScreenPresented: Bool {
-        guard let state = gateway.callState?.state else { return false }
-        return state == .dialing || state == .ringing || state == .active
+    private var connectionBar: some View {
+        HStack(spacing: 10) {
+            Text("LANDialer")
+                .font(.title3.weight(.bold))
+            Spacer(minLength: 4)
+            Menu {
+                if discovery.hosts.isEmpty {
+                    Text("No gateways found")
+                } else {
+                    ForEach(discovery.hosts) { host in
+                        Button {
+                            model.connect(to: host)
+                        } label: {
+                            Label("\(host.name) · \(host.endpoint)", systemImage: "wifi")
+                        }
+                    }
+                }
+                Button {
+                    model.connectManually()
+                } label: {
+                    Label("Reconnect", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(gateway.phase == .connected ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(gateway.phase == .connected ? "Connected" : "Offline")
+                            .font(.caption.weight(.semibold))
+                        if let endpoint = gateway.endpoint {
+                            Text(endpoint)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(GlassButtonStyle(cornerRadius: 24))
+            .accessibilityLabel("Gateway connection")
+
+            Button(action: onOpenSettings) {
+                Image(systemName: "gearshape")
+                    .font(.headline)
+                    .frame(width: 42, height: 42)
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(GlassButtonStyle(cornerRadius: 22))
+            .accessibilityLabel("Settings")
+        }
     }
 
     private var simSelector: some View {
         let sims = gateway.hostStatus?.sims ?? []
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             ForEach(1...2, id: \.self) { slot in
                 let sim = sims.first { $0.slotIndex == slot - 1 }
-                simChip(
-                    slot: slot,
-                    title: sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)",
-                    carrierName: sim?.carrierName,
-                    enabled: sim != nil
-                )
-            }
-        }
-    }
-
-    private func simChip(slot: Int, title: String, carrierName: String?, enabled: Bool) -> some View {
-        Button {
-            model.selectedSimSlot = slot
-        } label: {
-            VStack(spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                if let carrierName, !carrierName.isEmpty {
-                    Text(carrierName).font(.caption2)
+                Button {
+                    model.selectedSimSlot = slot
+                } label: {
+                    VStack(spacing: 1) {
+                        Text(sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        if let carrierName = sim?.carrierName, !carrierName.isEmpty {
+                            Text(carrierName)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .foregroundStyle(.primary)
                 }
+                .buttonStyle(GlassButtonStyle(
+                    tint: model.selectedSimSlot == slot ? .blue : .primary,
+                    cornerRadius: 12
+                ))
+                .disabled(sim == nil)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
-            .background(model.selectedSimSlot == slot ? Color.blue.opacity(0.16) : Color.gray.opacity(0.1))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
         }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
     }
 
     private var numberEntry: some View {
-        HStack {
-            Text(model.dialedNumber.isEmpty ? "Enter number" : model.dialedNumber)
-                .font(.system(size: 28, weight: .light, design: .rounded))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-            Spacer()
+        HStack(spacing: 10) {
+            DialedNumberField(text: $model.dialedNumber, selection: $model.dialedSelection)
+                .frame(height: 48)
+                .accessibilityLabel("Phone number")
             Button(action: model.deleteDigit) {
                 Image(systemName: "delete.left")
+                    .font(.title3)
+                    .frame(width: 48, height: 48)
+                    .foregroundStyle(.primary)
             }
-            .accessibilityLabel("Delete last digit")
+            .buttonStyle(GlassButtonStyle(cornerRadius: 15))
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.6)
+                    .onEnded { _ in
+                        model.clearNumber()
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+            )
+            .accessibilityLabel("Delete last digit; hold to clear number")
         }
-        .padding(.horizontal, 12)
-        .frame(height: 48)
+        .padding(.horizontal, 4)
     }
 
     private var keypad: some View {
-        let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]]
-        return VStack(spacing: 10) {
+        VStack(spacing: 8) {
             ForEach(rows.indices, id: \.self) { rowIndex in
-                HStack(spacing: 18) {
+                HStack(spacing: 12) {
                     ForEach(rows[rowIndex], id: \.self) { digit in
                         Button {
                             model.appendDigit(digit)
                         } label: {
                             Text(digit)
-                                .font(.system(size: 27, weight: .regular, design: .rounded))
-                                .frame(width: 72, height: 56)
-                                .background(Color.gray.opacity(0.1))
-                                .clipShape(Circle())
+                                .font(.system(size: 26, weight: .medium, design: .rounded))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 55)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(GlassButtonStyle(cornerRadius: 32))
+                        .accessibilityLabel(digit)
                     }
                 }
             }
@@ -123,127 +166,200 @@ struct DialpadView: View {
     }
 
     private var callButton: some View {
-        Button(action: model.placeCall) {
+        Button {
+            model.placeCall()
+        } label: {
             Label("Call", systemImage: "phone.fill")
                 .font(.headline)
-                .frame(width: 190, height: 50)
-                .background(Color.green)
-                .foregroundStyle(.white)
-                .clipShape(Capsule())
+                .foregroundStyle(.green)
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
         }
-        .disabled(model.dialedNumber.isEmpty)
+        .buttonStyle(GlassButtonStyle(tint: .green, cornerRadius: 25))
+        .disabled(model.dialedNumber.isEmpty || gateway.phase != .connected)
+        .opacity(model.dialedNumber.isEmpty || gateway.phase != .connected ? 0.48 : 1)
     }
 }
 
-private struct ConnectionPill: View {
-    @ObservedObject var gateway: GatewayClient
+private struct DialedNumberField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var selection: NSRange?
 
-    var body: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(gateway.phase == .connected ? Color.green : Color.orange)
-                .frame(width: 8, height: 8)
-            Text(statusText)
-                .font(.caption.weight(.semibold))
-            if let endpoint = gateway.endpoint {
-                Text("· \(endpoint)").font(.caption)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.gray.opacity(0.1))
-        .clipShape(Capsule())
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
     }
 
-    private var statusText: String {
-        switch gateway.phase {
-        case .connected: "Connected"
-        case .reconnecting: "Reconnecting"
-        case .searching, .connecting: "Searching"
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textDidChange(_:)), for: .editingChanged)
+        field.keyboardType = .phonePad
+        field.inputView = UIView(frame: .zero)
+        field.textContentType = .telephoneNumber
+        field.font = .systemFont(ofSize: 28, weight: .light)
+        field.textColor = .label
+        field.textAlignment = .center
+        field.adjustsFontSizeToFitWidth = true
+        field.minimumFontSize = 17
+        field.placeholder = "Enter number"
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.returnKeyType = .done
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if field.text != text {
+            field.text = text
+        }
+        guard let selection,
+              selection.location <= (text as NSString).length,
+              NSMaxRange(selection) <= (text as NSString).length,
+              let start = field.position(from: field.beginningOfDocument, offset: selection.location),
+              let end = field.position(from: start, offset: selection.length) else {
+            return
+        }
+        field.selectedTextRange = field.textRange(from: start, to: end)
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: DialedNumberField
+
+        init(_ parent: DialedNumberField) {
+            self.parent = parent
+        }
+
+        @objc func textDidChange(_ field: UITextField) {
+            parent.text = field.text ?? ""
+        }
+
+        func textFieldDidChangeSelection(_ field: UITextField) {
+            guard let selected = field.selectedTextRange else { return }
+            let location = field.offset(from: field.beginningOfDocument, to: selected.start)
+            let length = field.offset(from: selected.start, to: selected.end)
+            parent.selection = NSRange(location: location, length: length)
         }
     }
 }
 
-private struct InCallScreen: View {
+struct CallScreen: View {
     let call: CallState
     let incomingCall: IncomingCall?
     let outgoingNumber: String?
     @ObservedObject var gateway: GatewayClient
+    @State private var activeSince = Date()
 
     var body: some View {
-        let details = incomingCall?.callId == call.callId ? incomingCall : nil
+        let incoming = incomingCall?.callId == call.callId ? incomingCall : nil
         VStack(spacing: 24) {
             Spacer()
-            Text(call.state.rawValue)
+            Image(systemName: call.state == .ringing ? "phone.arrow.down.left" : "phone.fill")
+                .font(.system(size: 34, weight: .medium))
+                .foregroundStyle(.blue)
+                .frame(width: 92, height: 92)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.45)))
+            Text(call.state == .ringing ? "Incoming call" : call.state == .dialing ? "Calling" : "Call")
                 .font(.title2.weight(.semibold))
-            Text(details?.displayName ?? details?.number ?? outgoingNumber ?? (call.state == .ringing ? "Incoming call" : "Call"))
+                .foregroundStyle(.secondary)
+            Text(incoming?.displayName ?? incoming?.number ?? outgoingNumber ?? "Unknown caller")
                 .font(.largeTitle.weight(.medium))
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
-            if let number = details?.number, details?.displayName != nil {
-                Text(number).font(.title3).foregroundStyle(.secondary)
+            if let number = incoming?.number, incoming?.displayName != nil {
+                Text(number)
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
             }
 
-            Text("RX: \(gateway.rxPackets) · TX: \(gateway.txPackets) · \(gateway.audioStatus)")
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                .frame(maxWidth: .infinity)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                VStack(spacing: 12) {
+                    Text(call.state == .active ? duration(at: context.date) : call.state.rawValue)
+                        .font(.title3.monospacedDigit().weight(.medium))
+                    HStack(spacing: 18) {
+                        Label("RX \(gateway.rxPackets)", systemImage: "waveform")
+                        Label("TX \(gateway.txPackets)", systemImage: "mic")
+                    }
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    Text(gateway.audioStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
 
             Spacer()
             if call.state == .ringing {
-                HStack(spacing: 18) {
-                    actionButton("Answer", systemImage: "phone.fill", color: .green) {
-                        gateway.answer(callId: call.callId)
-                    }
-                    actionButton("Reject", systemImage: "phone.down.fill", color: .red) {
+                HStack(spacing: 14) {
+                    callAction("Decline", icon: "phone.down.fill", color: .red) {
                         gateway.reject(callId: call.callId)
+                    }
+                    callAction("Answer", icon: "phone.fill", color: .green) {
+                        gateway.answer(callId: call.callId)
                     }
                 }
             } else {
-                HStack(spacing: 16) {
-                    actionButton(
+                HStack(spacing: 14) {
+                    callAction(
                         gateway.isClientMuted ? "Unmute" : "Mute",
-                        systemImage: gateway.isClientMuted ? "mic.slash.fill" : "mic.fill",
-                        color: gateway.isClientMuted ? .orange : .gray
+                        icon: gateway.isClientMuted ? "mic.slash.fill" : "mic.fill",
+                        color: gateway.isClientMuted ? .orange : .primary
                     ) {
                         gateway.setClientMute(!gateway.isClientMuted)
                     }
-                    actionButton(
+                    callAction(
                         gateway.speakerEnabled ? "Speaker" : "Earpiece",
-                        systemImage: gateway.speakerEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                        color: gateway.speakerEnabled ? .blue : .gray
+                        icon: gateway.speakerEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                        color: gateway.speakerEnabled ? .blue : .primary
                     ) {
                         gateway.setSpeakerEnabled(!gateway.speakerEnabled)
                     }
                 }
-                actionButton("Hang Up", systemImage: "phone.down.fill", color: .red) {
+                callAction("End call", icon: "phone.down.fill", color: .red) {
                     gateway.hangup(callId: call.callId)
                 }
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: 10)
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground).ignoresSafeArea())
+        .background {
+            LinearGradient(
+                colors: [Color(.systemBackground), Color.blue.opacity(0.08)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        }
+        .onChange(of: call.state) { state in
+            if state == .active {
+                activeSince = Date()
+            }
+        }
     }
 
-    private func actionButton(
+    private func duration(at date: Date) -> String {
+        let seconds = max(0, Int(date.timeIntervalSince(activeSince)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private func callAction(
         _ title: String,
-        systemImage: String,
+        icon: String,
         color: Color,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Label(title, systemImage: systemImage)
+            Label(title, systemImage: icon)
                 .font(.headline)
+                .foregroundStyle(color)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-                .background(color)
-                .foregroundStyle(.white)
-                .clipShape(Capsule())
+                .frame(height: 54)
         }
+        .buttonStyle(GlassButtonStyle(tint: color, cornerRadius: 27))
     }
 }

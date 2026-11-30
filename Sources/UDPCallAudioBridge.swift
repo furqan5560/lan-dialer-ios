@@ -123,6 +123,7 @@ final class UDPCallAudioBridge {
     private var callAudioRequested = false
     private var permissionRequestPending = false
     private var muted = false
+    private var speakerEnabled = true
     private var sequence: UInt32 = 0
     private var rxPackets = 0
     private var txPackets = 0
@@ -241,7 +242,12 @@ final class UDPCallAudioBridge {
 
     func setSpeakerEnabled(_ enabled: Bool) {
         queue.async {
+            self.speakerEnabled = enabled
             do {
+                let options: AVAudioSession.CategoryOptions = enabled
+                    ? [.defaultToSpeaker, .allowBluetooth]
+                    : [.allowBluetooth]
+                try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: options)
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
             } catch {
                 self.audioStatus = error.localizedDescription
@@ -297,8 +303,10 @@ final class UDPCallAudioBridge {
     private func playDownlink(_ payload: Data) {
         guard callAudioRequested, let player,
               let format = AVAudioFormat(
-                standardFormatWithSampleRate: 16_000,
-                channels: 1
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
               ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
               let samples = buffer.floatChannelData?.pointee else {
             return
@@ -379,25 +387,38 @@ final class UDPCallAudioBridge {
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         do {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            let options: AVAudioSession.CategoryOptions = speakerEnabled
+                ? [.defaultToSpeaker, .allowBluetooth]
+                : [.allowBluetooth]
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
             try session.setActive(true)
 
             let input = engine.inputNode
             let inputFormat = input.outputFormat(forBus: 0)
-            guard inputFormat.sampleRate > 0 else {
+            let outputFormat = engine.outputNode.inputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0,
+                  inputFormat.commonFormat == .pcmFormatFloat32,
+                  outputFormat.sampleRate > 0,
+                  outputFormat.commonFormat == .pcmFormatFloat32 else {
                 throw AudioBridgeError.invalidInputFormat
             }
             guard let frameConverter = PCM16FrameConverter(inputFormat: inputFormat, onFrame: { [weak self] frame in
                 self?.enqueueUplink(frame)
             }), let playbackFormat = AVAudioFormat(
-                standardFormatWithSampleRate: 16_000,
-                channels: 1
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
             ) else {
                 throw AudioBridgeError.converterUnavailable
             }
 
             engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
+            let mixer = engine.mainMixerNode
+            guard mixer.outputFormat(forBus: 0).commonFormat == .pcmFormatFloat32 else {
+                throw AudioBridgeError.invalidMixerFormat
+            }
+            engine.connect(player, to: mixer, format: playbackFormat)
             input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { buffer, _ in
                 frameConverter.consume(buffer)
             }
@@ -409,7 +430,11 @@ final class UDPCallAudioBridge {
         } catch {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            do {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                print("Unable to deactivate audio session after startup failure: \(error)")
+            }
             audioStatus = error.localizedDescription
             publishDiagnostics()
             print("Unable to start call audio: \(error)")
@@ -417,20 +442,27 @@ final class UDPCallAudioBridge {
     }
 
     private func stopAudioOnQueue() {
+        var teardownError: String?
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             player?.stop()
             engine.stop()
             self.player = nil
             self.engine = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                teardownError = "Unable to deactivate audio session: \(error.localizedDescription)"
+                print("Unable to deactivate call audio session: \(error)")
+            }
         }
-        audioStatus = "Audio inactive"
+        audioStatus = teardownError ?? "Audio inactive"
         publishDiagnostics()
     }
 }
 
 private enum AudioBridgeError: Error {
     case invalidInputFormat
+    case invalidMixerFormat
     case converterUnavailable
 }

@@ -20,10 +20,11 @@ targets:
     info:
       path: Info.plist
       properties:
-        NSLocalNetworkUsageDescription: "Discover your Android phone and relay calls over your local hotspot."
+        NSLocalNetworkUsageDescription: "Find and connect to your LAN Dialer gateway on the local network to relay calls and verification codes."
         NSBonjourServices:
           - "_landialer._tcp"
-        NSMicrophoneUsageDescription: "Use the microphone for voice relay during calls."
+        NSMicrophoneUsageDescription: "Use the microphone to send your voice to the connected LAN Dialer gateway during calls."
+        NSContactsUsageDescription: "Browse contact names and phone numbers so you can choose a person to call through the connected gateway."
         UIBackgroundModes:
           - audio
           - voip

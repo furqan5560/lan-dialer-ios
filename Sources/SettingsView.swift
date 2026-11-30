@@ -39,6 +39,17 @@ struct SettingsView: View {
                     Button("Reconnect", action: model.connectManually)
                 }
 
+                Section("Incoming calls") {
+                    Picker("Ringtone", selection: $model.selectedRingtone) {
+                        ForEach(RingtoneOption.allCases) { ringtone in
+                            Text(ringtone.rawValue).tag(ringtone)
+                        }
+                    }
+                    Text("The selected tone repeats while an incoming gateway call is ringing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("Notifications") {
                     LabeledContent("Permission", value: notifications.authorizationStatus)
                     Button("Request notification permission") {

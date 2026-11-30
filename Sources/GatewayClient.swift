@@ -25,6 +25,9 @@ final class GatewayClient: ObservableObject {
     @Published private(set) var speakerEnabled = true
 
     var onOtpReceived: ((OtpReceived) -> Void)?
+    var onCallStateChanged: ((CallState?) -> Void)?
+    var onCallActionRequested: ((String) -> Void)?
+    var onMissedCallsReceived: (([MissedCallRecord]) -> Void)?
 
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -68,6 +71,7 @@ final class GatewayClient: ObservableObject {
             return
         }
 
+        clearCallState()
         reconnectTask?.cancel()
         targetHost = cleanedHost
         targetPort = port
@@ -90,9 +94,18 @@ final class GatewayClient: ObservableObject {
         send(Dial(number: number, subscriptionId: subscriptionId), type: "dial")
     }
 
-    func answer(callId: String) { send(Answer(callId: callId), type: "answer") }
-    func reject(callId: String) { send(Reject(callId: callId), type: "reject") }
-    func hangup(callId: String) { send(Hangup(callId: callId), type: "hangup") }
+    func answer(callId: String) {
+        onCallActionRequested?(callId)
+        send(Answer(callId: callId), type: "answer")
+    }
+    func reject(callId: String) {
+        onCallActionRequested?(callId)
+        send(Reject(callId: callId), type: "reject")
+    }
+    func hangup(callId: String) {
+        onCallActionRequested?(callId)
+        send(Hangup(callId: callId), type: "hangup")
+    }
     func setClientMute(_ muted: Bool) {
         isClientMuted = muted
         audioBridge.setMuted(muted)
@@ -215,6 +228,7 @@ final class GatewayClient: ObservableObject {
                 updateCallState(try decoder.decode(CallState.self, from: data))
             case "missed_calls_sync":
                 missedCalls = try decoder.decode(MissedCallsSync.self, from: data).calls
+                onMissedCallsReceived?(missedCalls)
             case "otp_received":
                 onOtpReceived?(try decoder.decode(OtpReceived.self, from: data))
             case "hello":
@@ -242,6 +256,15 @@ final class GatewayClient: ObservableObject {
     private func updateCallState(_ state: CallState) {
         callState = state
         audioBridge.setCallAudioActive(state.state == .dialing || state.state == .active)
+        onCallStateChanged?(state)
+    }
+
+    private func clearCallState() {
+        guard callState != nil || incomingCall != nil else { return }
+        callState = nil
+        incomingCall = nil
+        audioBridge.setCallAudioActive(false)
+        onCallStateChanged?(nil)
     }
 
     private func keepAlive(on socket: URLSessionWebSocketTask, generation: Int) async {
@@ -269,6 +292,7 @@ final class GatewayClient: ObservableObject {
     }
 
     private func scheduleReconnect() {
+        clearCallState()
         guard reconnectTask == nil || reconnectTask?.isCancelled == true else { return }
         generation += 1
         receiveTask?.cancel()

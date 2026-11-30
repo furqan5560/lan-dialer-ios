@@ -1,6 +1,15 @@
 import Foundation
 import Combine
+import Contacts
 import UIKit
+
+enum RingtoneOption: String, CaseIterable, Identifiable, Hashable {
+    case classic = "Classic"
+    case bright = "Bright"
+    case gentle = "Gentle"
+
+    var id: String { rawValue }
+}
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -9,20 +18,76 @@ final class AppModel: ObservableObject {
     let notifications = NotificationRelay()
 
     @Published private(set) var otps: [OtpReceived] = []
+    @Published private(set) var recentCalls: [RecentCallRecord] = []
     @Published var dialedNumber = ""
+    @Published var dialedSelection: NSRange?
     @Published private(set) var activeCallNumber: String?
     @Published var selectedSimSlot = 1
     @Published var manualHost: String
     @Published var manualPort: String
+    @Published var selectedRingtone: RingtoneOption {
+        didSet {
+            UserDefaults.standard.set(selectedRingtone.rawValue, forKey: "selectedRingtone")
+            if let call = gateway.callState,
+               call.state == .ringing,
+               gateway.incomingCall?.callId == call.callId,
+               ringtoneSuppressedCallId != call.callId {
+                ringtonePlayer.play(selectedRingtone)
+            }
+        }
+    }
+    @Published private(set) var contacts: [CNContact] = []
+    @Published private(set) var contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
+    @Published private(set) var contactsError: String?
 
     private let hostKey = "manualHost"
     private let portKey = "manualPort"
+    private let callHistoryKey = "recentCallHistory"
+    private let contactStore = CNContactStore()
+    private let ringtonePlayer = RingtonePlayer()
+    private var ringtoneSuppressedCallId: String?
+    private var lastCallState: CallState?
 
     init() {
         manualHost = UserDefaults.standard.string(forKey: "manualHost") ?? ""
         manualPort = UserDefaults.standard.string(forKey: "manualPort") ?? "8765"
+        selectedRingtone = RingtoneOption(
+            rawValue: UserDefaults.standard.string(forKey: "selectedRingtone") ?? ""
+        ) ?? .classic
+        if let savedHistory = UserDefaults.standard.data(forKey: callHistoryKey) {
+            do {
+                recentCalls = try JSONDecoder().decode([RecentCallRecord].self, from: savedHistory)
+            } catch {
+                print("Saved call history could not be decoded: \(error)")
+            }
+        }
         gateway.onOtpReceived = { [weak self] otp in
             self?.receive(otp)
+        }
+        gateway.onCallStateChanged = { [weak self] call in
+            guard let self else { return }
+            self.recordCallState(call)
+            if let call,
+               call.state == .ringing,
+               self.gateway.incomingCall?.callId == call.callId {
+                guard self.ringtoneSuppressedCallId != call.callId else { return }
+                self.ringtoneSuppressedCallId = nil
+                self.ringtonePlayer.play(self.selectedRingtone)
+                return
+            }
+            if call == nil || call?.state == .ended {
+                self.ringtoneSuppressedCallId = nil
+                self.activeCallNumber = nil
+            }
+            let callAudioWillRun = call?.state == .dialing || call?.state == .active
+            self.ringtonePlayer.stop(deactivateSession: !callAudioWillRun)
+        }
+        gateway.onCallActionRequested = { [weak self] callId in
+            self?.ringtoneSuppressedCallId = callId
+            self?.ringtonePlayer.stop()
+        }
+        gateway.onMissedCallsReceived = { [weak self] calls in
+            self?.mergeMissedCalls(calls)
         }
         discovery.onHostDiscovered = { [weak self] host in
             guard let self, self.manualHost.isEmpty, self.gateway.endpoint == nil else { return }
@@ -56,20 +121,65 @@ final class AppModel: ObservableObject {
 
     func appendDigit(_ digit: String) {
         dialedNumber.append(digit)
+        dialedSelection = NSRange(location: (dialedNumber as NSString).length, length: 0)
     }
 
     func deleteDigit() {
         guard !dialedNumber.isEmpty else { return }
-        dialedNumber.removeLast()
+        if let selection = dialedSelection,
+           selection.length > 0,
+           NSMaxRange(selection) <= (dialedNumber as NSString).length {
+            dialedNumber = (dialedNumber as NSString).replacingCharacters(in: selection, with: "")
+            dialedSelection = NSRange(location: selection.location, length: 0)
+        } else {
+            dialedNumber.removeLast()
+            dialedSelection = NSRange(location: (dialedNumber as NSString).length, length: 0)
+        }
     }
 
-    func placeCall() {
-        guard !dialedNumber.isEmpty else { return }
-        activeCallNumber = dialedNumber
+    func clearNumber() {
+        dialedNumber = ""
+        dialedSelection = NSRange(location: 0, length: 0)
+    }
+
+    func placeCall(number: String? = nil) {
+        let number = number ?? dialedNumber
+        guard !number.isEmpty else { return }
+        guard gateway.phase == .connected else {
+            print("Cannot place a call while disconnected from the gateway")
+            return
+        }
+        activeCallNumber = number
         let subscriptionId = gateway.hostStatus?.sims.first {
             $0.slotIndex == selectedSimSlot - 1
         }?.subscriptionId
-        gateway.dial(number: dialedNumber, subscriptionId: subscriptionId)
+        gateway.dial(number: number, subscriptionId: subscriptionId)
+    }
+
+    func requestContactsAccess() {
+        contactsError = nil
+        contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
+        switch contactsPermission {
+        case .authorized:
+            loadContacts()
+        case .notDetermined:
+            contactStore.requestAccess(for: .contacts) { [weak self] granted, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
+                    if granted {
+                        self.loadContacts()
+                    } else if let error {
+                        self.contactsError = error.localizedDescription
+                        print("Contacts permission request failed: \(error)")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            contacts = []
+        @unknown default:
+            contactsError = "Contacts permission status is unavailable."
+        }
     }
 
     func copy(_ otp: OtpReceived) {
@@ -81,5 +191,159 @@ final class AppModel: ObservableObject {
         otps.insert(otp, at: 0)
         otps = Array(otps.prefix(20))
         notifications.schedule(for: otp)
+    }
+
+    private func recordCallState(_ state: CallState?) {
+        guard let state else {
+            lastCallState = nil
+            return
+        }
+
+        switch state.state {
+        case .ringing:
+            if let incoming = gateway.incomingCall, incoming.callId == state.callId {
+                upsertRecentCall(
+                    callId: incoming.callId,
+                    number: incoming.number,
+                    displayName: incoming.displayName,
+                    timestampMs: nil,
+                    missed: false,
+                    simSlot: incoming.simSlot,
+                    simLabel: incoming.simLabel
+                )
+            }
+        case .active:
+            if let incoming = gateway.incomingCall, incoming.callId == state.callId {
+                upsertRecentCall(
+                    callId: incoming.callId,
+                    number: incoming.number,
+                    displayName: incoming.displayName,
+                    timestampMs: nil,
+                    missed: false,
+                    simSlot: incoming.simSlot,
+                    simLabel: incoming.simLabel
+                )
+            } else if let number = activeCallNumber {
+                recordOutgoingCall(callId: state.callId, number: number)
+            }
+        case .dialing:
+            if let number = activeCallNumber {
+                recordOutgoingCall(callId: state.callId, number: number)
+            }
+        case .ended:
+            if lastCallState?.callId == state.callId, lastCallState?.state == .ringing,
+               let index = recentCalls.firstIndex(where: { $0.callId == state.callId }) {
+                recentCalls[index].missed = true
+                saveCallHistory()
+            }
+        case .idle:
+            break
+        }
+        lastCallState = state
+    }
+
+    private func recordOutgoingCall(callId: String, number: String) {
+        let sim = gateway.hostStatus?.sims.first { $0.slotIndex == selectedSimSlot - 1 }
+        upsertRecentCall(
+            callId: callId,
+            number: number,
+            displayName: nil,
+            timestampMs: nil,
+            missed: false,
+            simSlot: selectedSimSlot,
+            simLabel: sim?.displayName.isEmpty == false ? sim?.displayName : sim?.carrierName
+        )
+    }
+
+    private func mergeMissedCalls(_ calls: [MissedCallRecord]) {
+        guard !calls.isEmpty else { return }
+        for call in calls {
+            upsertRecentCall(
+                callId: call.id,
+                number: call.number,
+                displayName: call.displayName,
+                timestampMs: call.timestampMs,
+                missed: true,
+                simSlot: call.simSlot,
+                simLabel: call.simLabel,
+                persist: false
+            )
+        }
+        saveCallHistory()
+    }
+
+    private func upsertRecentCall(
+        callId: String,
+        number: String,
+        displayName: String?,
+        timestampMs: Int64?,
+        missed: Bool,
+        simSlot: Int?,
+        simLabel: String?,
+        persist: Bool = true
+    ) {
+        let existing = recentCalls.first { $0.callId == callId }
+        let record = RecentCallRecord(
+            callId: callId,
+            number: number,
+            displayName: displayName ?? existing?.displayName,
+            timestampMs: timestampMs ?? existing?.timestampMs ?? Int64(Date().timeIntervalSince1970 * 1_000),
+            missed: missed || existing?.missed == true,
+            simSlot: simSlot ?? existing?.simSlot,
+            simLabel: simLabel ?? existing?.simLabel
+        )
+        recentCalls = ([record] + recentCalls.filter { $0.callId != callId })
+            .sorted { $0.timestampMs > $1.timestampMs }
+            .prefix(100)
+            .map { $0 }
+        if persist {
+            saveCallHistory()
+        }
+    }
+
+    private func saveCallHistory() {
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(recentCalls), forKey: callHistoryKey)
+        } catch {
+            print("Unable to save call history: \(error)")
+        }
+    }
+
+    private func loadContacts() {
+        let keys: [CNKeyDescriptor] = [
+            CNContactGivenNameKey as CNKeyDescriptor,
+            CNContactFamilyNameKey as CNKeyDescriptor,
+            CNContactPhoneNumbersKey as CNKeyDescriptor
+        ]
+        let request = CNContactFetchRequest(keysToFetch: keys)
+        let store = contactStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                var loadedContacts: [CNContact] = []
+                try store.enumerateContacts(with: request) { contact, _ in
+                    if !contact.phoneNumbers.isEmpty {
+                        loadedContacts.append(contact)
+                    }
+                }
+                loadedContacts.sort {
+                    let left = CNContactFormatter.string(from: $0, style: .fullName) ?? $0.givenName
+                    let right = CNContactFormatter.string(from: $1, style: .fullName) ?? $1.givenName
+                    return left.localizedStandardCompare(right) == .orderedAscending
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.contacts = loadedContacts
+                    self.contactsPermission = .authorized
+                    self.contactsError = nil
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.contacts = []
+                    self.contactsError = error.localizedDescription
+                    print("Unable to load contacts: \(error)")
+                }
+            }
+        }
     }
 }
