@@ -1,10 +1,15 @@
 import AVFoundation
+import Darwin
 import Foundation
-import Network
 
 private struct DecodedAudioPacket {
     let direction: UInt8
     let payload: Data
+}
+
+private struct UDPPeerAddress {
+    var storage: sockaddr_storage
+    var length: socklen_t
 }
 
 private enum AudioPacketCodec {
@@ -110,9 +115,10 @@ private final class PCM16FrameConverter {
 
 final class UDPCallAudioBridge {
     private let queue = DispatchQueue(label: "com.landialer.audio-bridge")
-    private var listener: NWListener?
-    private var peerConnection: NWConnection?
-    private var peerEndpoint: NWEndpoint?
+    private var socketFD: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var resolvedHostAddress: UDPPeerAddress?
+    private var downlinkPeerAddress: UDPPeerAddress?
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var callAudioRequested = false
@@ -122,32 +128,95 @@ final class UDPCallAudioBridge {
 
     func startListener(onPortReady: @escaping (UInt16) -> Void) {
         queue.async {
-            guard self.listener == nil,
-                  let ephemeralPort = NWEndpoint.Port(rawValue: 0) else { return }
-            do {
-                let listener = try NWListener(using: .udp, on: ephemeralPort)
-                listener.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        if let port = listener.port?.rawValue {
-                            DispatchQueue.main.async { onPortReady(port) }
-                        }
-                    case .failed(let error):
-                        print("UDP audio listener failed: \(error)")
-                    default:
-                        break
-                    }
-                }
-                listener.newConnectionHandler = { [weak self] connection in
-                    guard let self else { return }
-                    connection.start(queue: self.queue)
-                    self.receiveNextMessage(on: connection)
-                }
-                self.listener = listener
-                listener.start(queue: self.queue)
-            } catch {
-                print("Unable to start UDP audio listener: \(error)")
+            guard self.socketFD < 0 else { return }
+            let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else {
+                print("Unable to create UDP audio socket: \(String(cString: strerror(errno)))")
+                return
             }
+
+            var ipv6Only: Int32 = 0
+            guard setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &ipv6Only, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                print("Unable to disable IPv6-only mode: \(String(cString: strerror(errno)))")
+                Darwin.close(fd)
+                return
+            }
+
+            var localAddress = sockaddr_in6()
+            localAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            localAddress.sin6_family = sa_family_t(AF_INET6)
+            localAddress.sin6_port = 0
+            localAddress.sin6_addr = in6addr_any
+            let bindResult = withUnsafePointer(to: &localAddress) { address in
+                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            guard bindResult == 0 else {
+                print("Unable to bind UDP audio socket: \(String(cString: strerror(errno)))")
+                Darwin.close(fd)
+                return
+            }
+
+            var boundAddress = sockaddr_in6()
+            var boundLength = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            let nameResult = withUnsafeMutablePointer(to: &boundAddress) { address in
+                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &boundLength)
+                }
+            }
+            guard nameResult == 0 else {
+                print("Unable to read UDP audio port: \(String(cString: strerror(errno)))")
+                Darwin.close(fd)
+                return
+            }
+
+            let port = UInt16(bigEndian: boundAddress.sin6_port)
+            guard port > 0 else {
+                print("UDP audio socket bound to an invalid port")
+                Darwin.close(fd)
+                return
+            }
+
+            self.socketFD = fd
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.queue)
+            source.setEventHandler { [weak self] in self?.receiveDatagram() }
+            source.setCancelHandler { Darwin.close(fd) }
+            self.readSource = source
+            source.resume()
+            DispatchQueue.main.async { onPortReady(port) }
+        }
+    }
+
+    func resolveRemoteHost(_ host: String) {
+        queue.async {
+            let hostname = host.hasPrefix("[") && host.hasSuffix("]")
+                ? String(host.dropFirst().dropLast())
+                : host
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_DGRAM
+            hints.ai_protocol = IPPROTO_UDP
+            var results: UnsafeMutablePointer<addrinfo>?
+            let result = getaddrinfo(hostname, nil, &hints, &results)
+            guard result == 0, let firstResult = results else {
+                print("Unable to resolve UDP audio host '\(hostname)': \(String(cString: gai_strerror(result)))")
+                return
+            }
+            defer { freeaddrinfo(results) }
+
+            var current: UnsafeMutablePointer<addrinfo>? = firstResult
+            while let addressInfo = current?.pointee {
+                if addressInfo.ai_family == AF_INET || addressInfo.ai_family == AF_INET6,
+                   addressInfo.ai_addrlen <= socklen_t(MemoryLayout<sockaddr_storage>.size) {
+                    var storage = sockaddr_storage()
+                    memcpy(&storage, addressInfo.ai_addr, Int(addressInfo.ai_addrlen))
+                    self.resolvedHostAddress = UDPPeerAddress(storage: storage, length: socklen_t(addressInfo.ai_addrlen))
+                    return
+                }
+                current = addressInfo.ai_next
+            }
+            print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
         }
     }
 
@@ -166,24 +235,45 @@ final class UDPCallAudioBridge {
         queue.async { self.muted = muted }
     }
 
-    private func receiveNextMessage(on connection: NWConnection) {
-        connection.receiveMessage { [weak self, weak connection] content, _, _, error in
-            guard let self, let connection else { return }
-            if let content, let packet = AudioPacketCodec.decode(content), packet.direction == 1 {
-                self.peerEndpoint = connection.endpoint
-                self.peerConnection = connection
-                self.playDownlink(packet.payload)
-            }
-            if let error {
-                print("UDP audio receive failed: \(error)")
-                connection.cancel()
-                if self.peerConnection === connection {
-                    self.peerConnection = nil
-                    self.peerEndpoint = nil
+    private func receiveDatagram() {
+        guard socketFD >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 2_048)
+        var sender = sockaddr_storage()
+        var senderLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let receivedCount = buffer.withUnsafeMutableBytes { bytes in
+            withUnsafeMutablePointer(to: &sender) { address in
+                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(socketFD, bytes.baseAddress, bytes.count, 0, $0, &senderLength)
                 }
-                return
             }
-            self.receiveNextMessage(on: connection)
+        }
+        guard receivedCount >= 0 else {
+            if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                print("UDP audio receive failed: \(String(cString: strerror(errno)))")
+            }
+            return
+        }
+        let data = Data(buffer.prefix(receivedCount))
+        guard let packet = AudioPacketCodec.decode(data), packet.direction == 1 else { return }
+        applyResolvedIPv6Scope(to: &sender)
+        downlinkPeerAddress = UDPPeerAddress(storage: sender, length: senderLength)
+        playDownlink(packet.payload)
+    }
+
+    private func applyResolvedIPv6Scope(to sender: inout sockaddr_storage) {
+        guard sender.ss_family == sa_family_t(AF_INET6),
+              let resolvedHostAddress,
+              resolvedHostAddress.storage.ss_family == sa_family_t(AF_INET6) else { return }
+        var senderAddress = withUnsafePointer(to: sender) { pointer in
+            pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        }
+        guard senderAddress.sin6_scope_id == 0 else { return }
+        let resolvedAddress = withUnsafePointer(to: resolvedHostAddress.storage) { pointer in
+            pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        }
+        senderAddress.sin6_scope_id = resolvedAddress.sin6_scope_id
+        withUnsafeMutablePointer(to: &sender) { pointer in
+            memcpy(pointer, &senderAddress, MemoryLayout<sockaddr_in6>.size)
         }
     }
 
@@ -210,9 +300,8 @@ final class UDPCallAudioBridge {
 
     private func enqueueUplink(_ payload: Data) {
         queue.async {
-            guard !self.muted,
-                  self.peerEndpoint != nil,
-                  let peerConnection = self.peerConnection else { return }
+            guard !self.muted, self.socketFD >= 0,
+                  let peerAddress = self.downlinkPeerAddress else { return }
             let timestamp = UInt32(truncatingIfNeeded: Int64(Date().timeIntervalSince1970 * 1_000))
             guard let packet = AudioPacketCodec.encode(
                 direction: 2,
@@ -221,9 +310,16 @@ final class UDPCallAudioBridge {
                 payload: payload
             ) else { return }
             self.sequence &+= 1
-            peerConnection.send(content: packet, completion: .contentProcessed { error in
-                if let error { print("UDP audio send failed: \(error)") }
-            })
+            let sentCount = packet.withUnsafeBytes { bytes in
+                withUnsafePointer(to: peerAddress.storage) { address in
+                    address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(self.socketFD, bytes.baseAddress, bytes.count, 0, $0, peerAddress.length)
+                    }
+                }
+            }
+            if sentCount != packet.count {
+                print("UDP audio send failed: \(String(cString: strerror(errno)))")
+            }
         }
     }
 

@@ -58,6 +58,7 @@ final class GatewayClient: ObservableObject {
         reconnectTask?.cancel()
         targetHost = cleanedHost
         targetPort = port
+        audioBridge.resolveRemoteHost(cleanedHost)
         endpoint = "\(cleanedHost):\(port)"
         phase = reconnecting ? .reconnecting : .connecting
         reconnectAttempt = 0
