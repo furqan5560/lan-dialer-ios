@@ -112,6 +112,7 @@ final class UDPCallAudioBridge {
     private let queue = DispatchQueue(label: "com.landialer.audio-bridge")
     private var listener: NWListener?
     private var peerConnection: NWConnection?
+    private var peerEndpoint: NWEndpoint?
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var callAudioRequested = false
@@ -169,13 +170,17 @@ final class UDPCallAudioBridge {
         connection.receiveMessage { [weak self, weak connection] content, _, _, error in
             guard let self, let connection else { return }
             if let content, let packet = AudioPacketCodec.decode(content), packet.direction == 1 {
+                self.peerEndpoint = connection.endpoint
                 self.peerConnection = connection
                 self.playDownlink(packet.payload)
             }
             if let error {
                 print("UDP audio receive failed: \(error)")
                 connection.cancel()
-                if self.peerConnection === connection { self.peerConnection = nil }
+                if self.peerConnection === connection {
+                    self.peerConnection = nil
+                    self.peerEndpoint = nil
+                }
                 return
             }
             self.receiveNextMessage(on: connection)
@@ -205,7 +210,9 @@ final class UDPCallAudioBridge {
 
     private func enqueueUplink(_ payload: Data) {
         queue.async {
-            guard !self.muted, let peerConnection = self.peerConnection else { return }
+            guard !self.muted,
+                  self.peerEndpoint != nil,
+                  let peerConnection = self.peerConnection else { return }
             let timestamp = UInt32(truncatingIfNeeded: Int64(Date().timeIntervalSince1970 * 1_000))
             guard let packet = AudioPacketCodec.encode(
                 direction: 2,

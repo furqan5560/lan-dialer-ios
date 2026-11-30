@@ -30,16 +30,20 @@ final class GatewayClient: ObservableObject {
     private var targetHost: String?
     private var targetPort = 8765
     private var udpAudioPort: Int?
+    private var helloSocketGeneration: Int?
+    private var announcedAudioPort: Int?
     private let audioBridge = UDPCallAudioBridge()
 
     init() {
         audioBridge.startListener { [weak self] port in
             Task { @MainActor in
                 guard let self else { return }
-                self.udpAudioPort = Int(port)
-                if self.socket != nil {
-                    self.sendHello()
+                guard port > 0 else {
+                    print("Ignoring invalid UDP audio port: \(port)")
+                    return
                 }
+                self.udpAudioPort = Int(port)
+                self.sendHello()
             }
         }
     }
@@ -205,7 +209,15 @@ final class GatewayClient: ObservableObject {
     }
 
     private func sendHello() {
+        guard socket != nil,
+              let udpAudioPort,
+              udpAudioPort > 0,
+              helloSocketGeneration != generation || announcedAudioPort != udpAudioPort else {
+            return
+        }
         send(Hello(deviceName: UIDevice.current.name, protocolVersion: 1, udpPort: udpAudioPort), type: "hello")
+        helloSocketGeneration = generation
+        announcedAudioPort = udpAudioPort
     }
 
     private func updateCallState(_ state: CallState) {
