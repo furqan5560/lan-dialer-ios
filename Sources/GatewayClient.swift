@@ -29,6 +29,20 @@ final class GatewayClient: ObservableObject {
     private var reconnectAttempt = 0
     private var targetHost: String?
     private var targetPort = 8765
+    private var udpAudioPort: Int?
+    private let audioBridge = UDPCallAudioBridge()
+
+    init() {
+        audioBridge.startListener { [weak self] port in
+            Task { @MainActor in
+                guard let self else { return }
+                self.udpAudioPort = Int(port)
+                if self.socket != nil {
+                    self.sendHello()
+                }
+            }
+        }
+    }
 
     func connect(host: String, port: Int, reconnecting: Bool = false) {
         let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,7 +75,10 @@ final class GatewayClient: ObservableObject {
     func answer(callId: String) { send(Answer(callId: callId), type: "answer") }
     func reject(callId: String) { send(Reject(callId: callId), type: "reject") }
     func hangup(callId: String) { send(Hangup(callId: callId), type: "hangup") }
-    func setClientMute(_ muted: Bool) { send(SetClientMute(muted: muted), type: "set_client_mute") }
+    func setClientMute(_ muted: Bool) {
+        audioBridge.setMuted(muted)
+        send(SetClientMute(muted: muted), type: "set_client_mute")
+    }
     func cancelRing(callId: String, reason: String) {
         send(CancelRing(callId: callId, reason: reason), type: "cancel_ring")
     }
@@ -93,7 +110,7 @@ final class GatewayClient: ObservableObject {
         socket = newSocket
         newSocket.resume()
         phase = .connected
-        send(Hello(deviceName: UIDevice.current.name, protocolVersion: 1, udpPort: nil), type: "hello")
+        sendHello()
 
         receiveTask = Task { [weak self, weak newSocket] in
             guard let self, let newSocket else { return }
@@ -167,12 +184,12 @@ final class GatewayClient: ObservableObject {
                 let call = try decoder.decode(IncomingCall.self, from: data)
                 incomingCall = call
                 if let state = CallPhase(rawValue: call.state) {
-                    callState = CallState(callId: call.callId, state: state)
+                    updateCallState(CallState(callId: call.callId, state: state))
                 }
             case "ring_status":
                 ringStatus = try decoder.decode(RingStatus.self, from: data)
             case "call_state":
-                callState = try decoder.decode(CallState.self, from: data)
+                updateCallState(try decoder.decode(CallState.self, from: data))
             case "missed_calls_sync":
                 missedCalls = try decoder.decode(MissedCallsSync.self, from: data).calls
             case "otp_received":
@@ -185,6 +202,15 @@ final class GatewayClient: ObservableObject {
         } catch {
             print("Ignoring malformed gateway message '\(type)': \(error)")
         }
+    }
+
+    private func sendHello() {
+        send(Hello(deviceName: UIDevice.current.name, protocolVersion: 1, udpPort: udpAudioPort), type: "hello")
+    }
+
+    private func updateCallState(_ state: CallState) {
+        callState = state
+        audioBridge.setCallAudioActive(state.state == .dialing || state.state == .active)
     }
 
     private func keepAlive(on socket: URLSessionWebSocketTask, generation: Int) async {
