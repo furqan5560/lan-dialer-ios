@@ -84,7 +84,8 @@ final class AppModel: ObservableObject {
         }
         gateway.onCallActionRequested = { [weak self] callId in
             self?.ringtoneSuppressedCallId = callId
-            self?.ringtonePlayer.stop()
+            let managedByCallKit = self?.gateway.callKitManager.activeCallUUID != nil
+            self?.ringtonePlayer.stop(deactivateSession: !managedByCallKit)
         }
         gateway.onMissedCallsReceived = { [weak self] calls in
             self?.mergeMissedCalls(calls)

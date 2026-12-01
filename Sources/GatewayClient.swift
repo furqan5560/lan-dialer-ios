@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CallKit
 import UIKit
 
 enum ConnectionPhase: Equatable {
@@ -29,6 +30,7 @@ final class GatewayClient: ObservableObject {
     var onCallActionRequested: ((String) -> Void)?
     var onMissedCallsReceived: (([MissedCallRecord]) -> Void)?
 
+    let callKitManager = CallKitManager()
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -41,8 +43,38 @@ final class GatewayClient: ObservableObject {
     private var helloSocketGeneration: Int?
     private var announcedAudioPort: Int?
     private let audioBridge = UDPCallAudioBridge()
+    private var callKitUUIDByCallId: [String: UUID] = [:]
 
     init() {
+        callKitManager.onAnswer = { [weak self] uuid in
+            self?.answerFromCallKit(uuid: uuid)
+        }
+        callKitManager.onEnd = { [weak self] uuid in
+            self?.endFromCallKit(uuid: uuid)
+        }
+        callKitManager.onMute = { [weak self] muted in
+            self?.setClientMute(muted)
+        }
+        callKitManager.onAudioSessionActivationChanged = { [weak self] active in
+            self?.audioBridge.setCallKitAudioSessionActive(active)
+        }
+        callKitManager.onAudioSessionManagementChanged = { [weak self] managed in
+            self?.audioBridge.setCallKitAudioSessionManaged(managed)
+        }
+        callKitManager.onCallEnded = { [weak self] uuid in
+            self?.audioBridge.setCallAudioActive(false)
+            self?.callKitUUIDByCallId = self?.callKitUUIDByCallId.filter { $0.value != uuid } ?? [:]
+        }
+        callKitManager.onProviderReset = { [weak self] uuid in
+            guard let self else { return }
+            if let uuid {
+                self.callKitUUIDByCallId = self.callKitUUIDByCallId.filter { $0.value != uuid }
+            }
+            self.clearCallState(reportCallKit: false)
+        }
+        callKitManager.onIncomingCallReportFailed = { [weak self] uuid in
+            self?.callKitUUIDByCallId = self?.callKitUUIDByCallId.filter { $0.value != uuid } ?? [:]
+        }
         audioBridge.onDiagnostics = { [weak self] rxPackets, txPackets, audioStatus in
             Task { @MainActor in
                 guard let self else { return }
@@ -95,14 +127,46 @@ final class GatewayClient: ObservableObject {
     }
 
     func answer(callId: String) {
+        if let uuid = callKitUUIDByCallId[callId] {
+            callKitManager.requestAnswer(for: uuid) { [weak self] in
+                self?.answerOverLAN(callId: callId)
+            }
+            return
+        }
+        answerOverLAN(callId: callId)
+    }
+
+    private func answerOverLAN(callId: String) {
         onCallActionRequested?(callId)
         send(Answer(callId: callId), type: "answer")
     }
+
     func reject(callId: String) {
+        if let uuid = callKitUUIDByCallId[callId] {
+            callKitManager.requestEnd(for: uuid) { [weak self] in
+                self?.rejectOverLAN(callId: callId)
+            }
+            return
+        }
+        rejectOverLAN(callId: callId)
+    }
+
+    private func rejectOverLAN(callId: String) {
         onCallActionRequested?(callId)
         send(Reject(callId: callId), type: "reject")
     }
+
     func hangup(callId: String) {
+        if let uuid = callKitUUIDByCallId[callId] {
+            callKitManager.requestEnd(for: uuid) { [weak self] in
+                self?.hangupOverLAN(callId: callId)
+            }
+            return
+        }
+        hangupOverLAN(callId: callId)
+    }
+
+    private func hangupOverLAN(callId: String) {
         onCallActionRequested?(callId)
         send(Hangup(callId: callId), type: "hangup")
     }
@@ -113,6 +177,7 @@ final class GatewayClient: ObservableObject {
     }
     func setSpeakerEnabled(_ enabled: Bool) {
         speakerEnabled = enabled
+        callKitManager.setSpeakerEnabled(enabled)
         audioBridge.setSpeakerEnabled(enabled)
     }
     func cancelRing(callId: String, reason: String) {
@@ -221,6 +286,8 @@ final class GatewayClient: ObservableObject {
                 incomingCall = call
                 if let state = CallPhase(rawValue: call.state) {
                     updateCallState(CallState(callId: call.callId, state: state))
+                } else {
+                    reportIncomingCallIfNeeded(call)
                 }
             case "ring_status":
                 ringStatus = try decoder.decode(RingStatus.self, from: data)
@@ -254,13 +321,54 @@ final class GatewayClient: ObservableObject {
     }
 
     private func updateCallState(_ state: CallState) {
+        let previousState = callState
         callState = state
         audioBridge.setCallAudioActive(state.state == .dialing || state.state == .active)
+        if state.state == .ringing,
+           let incomingCall,
+           incomingCall.callId == state.callId {
+            reportIncomingCallIfNeeded(incomingCall)
+        }
+        if state.state == .ended,
+           let uuid = callKitUUIDByCallId[state.callId] {
+            let reason: CXCallEndedReason = previousState?.state == .ringing ? .unanswered : .remoteEnded
+            callKitManager.reportCallEnded(uuid: uuid, reason: reason)
+        }
         onCallStateChanged?(state)
     }
 
-    private func clearCallState() {
-        guard callState != nil || incomingCall != nil else { return }
+    private func reportIncomingCallIfNeeded(_ call: IncomingCall) {
+        guard phase == .connected,
+              callKitUUIDByCallId[call.callId] == nil else { return }
+        let uuid = UUID()
+        callKitUUIDByCallId[call.callId] = uuid
+        callKitManager.reportIncomingCall(
+            uuid: uuid,
+            handle: call.number,
+            displayName: call.displayName
+        )
+    }
+
+    private func answerFromCallKit(uuid: UUID) {
+        guard let callId = callKitUUIDByCallId.first(where: { $0.value == uuid })?.key else { return }
+        audioBridge.setCallAudioActive(true)
+        answerOverLAN(callId: callId)
+    }
+
+    private func endFromCallKit(uuid: UUID) {
+        guard let callId = callKitUUIDByCallId.first(where: { $0.value == uuid })?.key else { return }
+        if callState?.callId == callId, callState?.state == .ringing {
+            rejectOverLAN(callId: callId)
+        } else {
+            hangupOverLAN(callId: callId)
+        }
+    }
+
+    private func clearCallState(reportCallKit: Bool = true) {
+        guard callState != nil || incomingCall != nil || !callKitUUIDByCallId.isEmpty else { return }
+        if reportCallKit, let uuid = callKitManager.activeCallUUID {
+            callKitManager.reportCallEnded(uuid: uuid, reason: .failed)
+        }
         callState = nil
         incomingCall = nil
         audioBridge.setCallAudioActive(false)

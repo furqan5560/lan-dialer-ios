@@ -121,6 +121,8 @@ final class UDPCallAudioBridge {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var callAudioRequested = false
+    private var callKitAudioSessionManaged = false
+    private var callKitAudioSessionActive = false
     private var permissionRequestPending = false
     private var muted = false
     private var speakerEnabled = true
@@ -231,7 +233,30 @@ final class UDPCallAudioBridge {
             if active {
                 self.startAudioOnQueue()
             } else {
-                self.stopAudioOnQueue()
+                self.stopAudioOnQueue(deactivateSession: !self.callKitAudioSessionManaged)
+            }
+        }
+    }
+
+    func setCallKitAudioSessionManaged(_ managed: Bool) {
+        queue.async {
+            self.callKitAudioSessionManaged = managed
+            if !managed {
+                self.callKitAudioSessionActive = false
+                self.stopAudioOnQueue(deactivateSession: false)
+            } else if self.callAudioRequested && self.callKitAudioSessionActive {
+                self.startAudioOnQueue()
+            }
+        }
+    }
+
+    func setCallKitAudioSessionActive(_ active: Bool) {
+        queue.async {
+            self.callKitAudioSessionActive = active
+            if active {
+                self.startAudioOnQueue()
+            } else {
+                self.stopAudioOnQueue(deactivateSession: false)
             }
         }
     }
@@ -244,10 +269,12 @@ final class UDPCallAudioBridge {
         queue.async {
             self.speakerEnabled = enabled
             do {
-                let options: AVAudioSession.CategoryOptions = enabled
-                    ? [.defaultToSpeaker, .allowBluetooth]
-                    : [.allowBluetooth]
-                try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                if !self.callKitAudioSessionManaged {
+                    let options: AVAudioSession.CategoryOptions = enabled
+                        ? [.defaultToSpeaker, .allowBluetooth]
+                        : [.allowBluetooth]
+                    try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                }
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
             } catch {
                 self.audioStatus = error.localizedDescription
@@ -363,7 +390,8 @@ final class UDPCallAudioBridge {
     }
 
     private func startAudioOnQueue() {
-        guard callAudioRequested, engine == nil, !permissionRequestPending else { return }
+        guard callAudioRequested, engine == nil, !permissionRequestPending,
+              !callKitAudioSessionManaged || callKitAudioSessionActive else { return }
         permissionRequestPending = true
         audioStatus = "Requesting microphone"
         publishDiagnostics()
@@ -371,7 +399,8 @@ final class UDPCallAudioBridge {
             guard let self else { return }
             self.queue.async {
                 self.permissionRequestPending = false
-                guard self.callAudioRequested else { return }
+                guard self.callAudioRequested,
+                      !self.callKitAudioSessionManaged || self.callKitAudioSessionActive else { return }
                 guard granted else {
                     self.audioStatus = "Mic denied"
                     self.publishDiagnostics()
@@ -383,6 +412,8 @@ final class UDPCallAudioBridge {
     }
 
     private func configureAndStartAudio() {
+        guard callAudioRequested,
+              !callKitAudioSessionManaged || callKitAudioSessionActive else { return }
         let session = AVAudioSession.sharedInstance()
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
@@ -390,8 +421,10 @@ final class UDPCallAudioBridge {
             let options: AVAudioSession.CategoryOptions = speakerEnabled
                 ? [.defaultToSpeaker, .allowBluetooth]
                 : [.allowBluetooth]
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-            try session.setActive(true)
+            if !callKitAudioSessionManaged {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                try session.setActive(true)
+            }
 
             let input = engine.inputNode
             let inputFormat = input.outputFormat(forBus: 0)
@@ -430,10 +463,12 @@ final class UDPCallAudioBridge {
         } catch {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
-            do {
-                try session.setActive(false, options: .notifyOthersOnDeactivation)
-            } catch {
-                print("Unable to deactivate audio session after startup failure: \(error)")
+            if !callKitAudioSessionManaged {
+                do {
+                    try session.setActive(false, options: .notifyOthersOnDeactivation)
+                } catch {
+                    print("Unable to deactivate audio session after startup failure: \(error)")
+                }
             }
             audioStatus = error.localizedDescription
             publishDiagnostics()
@@ -441,7 +476,7 @@ final class UDPCallAudioBridge {
         }
     }
 
-    private func stopAudioOnQueue() {
+    private func stopAudioOnQueue(deactivateSession: Bool) {
         var teardownError: String?
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -449,11 +484,13 @@ final class UDPCallAudioBridge {
             engine.stop()
             self.player = nil
             self.engine = nil
-            do {
-                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            } catch {
-                teardownError = "Unable to deactivate audio session: \(error.localizedDescription)"
-                print("Unable to deactivate call audio session: \(error)")
+            if deactivateSession {
+                do {
+                    try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                } catch {
+                    teardownError = "Unable to deactivate audio session: \(error.localizedDescription)"
+                    print("Unable to deactivate call audio session: \(error)")
+                }
             }
         }
         audioStatus = teardownError ?? "Audio inactive"
