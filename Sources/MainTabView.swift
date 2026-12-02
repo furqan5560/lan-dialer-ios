@@ -40,24 +40,33 @@ struct MainTabView: View {
     }
 
     var body: some View {
-        tabContent
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                tabBar
+        ZStack {
+            LinearGradient(
+                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea(.container, edges: .top)
+
+            tabContent
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            tabBar
+        }
+        .tint(.blue)
+        .fullScreenCover(isPresented: Binding(
+            get: { isCallScreenPresented },
+            set: { _ in }
+        )) {
+            if let call = gateway.callState {
+                CallScreen(
+                    call: call,
+                    incomingCall: gateway.incomingCall,
+                    outgoingNumber: model.activeCallNumber,
+                    gateway: gateway
+                )
             }
-            .tint(.blue)
-            .fullScreenCover(isPresented: Binding(
-                get: { isCallScreenPresented },
-                set: { _ in }
-            )) {
-                if let call = gateway.callState {
-                    CallScreen(
-                        call: call,
-                        incomingCall: gateway.incomingCall,
-                        outgoingNumber: model.activeCallNumber,
-                        gateway: gateway
-                    )
-                }
-            }
+        }
     }
 
     @ViewBuilder

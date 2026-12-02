@@ -40,6 +40,7 @@ final class GatewayClient: ObservableObject {
     private var reconnectAttempt = 0
     private var targetHost: String?
     private var targetPort = 8765
+    private var selectedSimSlot = 1
     private var udpAudioPort: Int?
     private var helloSocketGeneration: Int?
     private var announcedAudioPort: Int?
@@ -151,8 +152,18 @@ final class GatewayClient: ObservableObject {
         }
     }
 
-    func dial(number: String, subscriptionId: Int?) {
-        send(Dial(number: number, subscriptionId: subscriptionId), type: "dial")
+    func selectSim(slot: Int) {
+        guard (1...2).contains(slot) else {
+            print("Ignoring invalid SIM slot: \(slot)")
+            return
+        }
+        selectedSimSlot = slot
+        guard socket != nil else { return }
+        send(SelectSim(simSlot: slot), type: "select_sim")
+    }
+
+    func dial(number: String, simSlot: Int, subscriptionId: Int?) {
+        send(Dial(number: number, simSlot: simSlot, subscriptionId: subscriptionId), type: "dial")
     }
 
     func answer(callId: String) {
@@ -241,6 +252,7 @@ final class GatewayClient: ObservableObject {
         newSocket.resume()
         reconnectTask = nil
         sendHello()
+        send(SelectSim(simSlot: selectedSimSlot), type: "select_sim")
 
         receiveTask = Task { [weak self, weak newSocket] in
             guard let self, let newSocket else { return }

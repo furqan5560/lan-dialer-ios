@@ -11,6 +11,13 @@ enum RingtoneOption: String, CaseIterable, Identifiable, Hashable {
     var id: String { rawValue }
 }
 
+struct CachedContact: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var fullName: String
+    var phoneNumbers: [String]
+    var initials: String
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let gateway = GatewayClient()
@@ -22,7 +29,7 @@ final class AppModel: ObservableObject {
     @Published var dialedNumber = ""
     @Published var dialedSelection: NSRange?
     @Published private(set) var activeCallNumber: String?
-    @Published var selectedSimSlot = 1
+    @Published private(set) var selectedSimSlot = 1
     @Published var manualHost: String
     @Published var manualPort: String
     @Published var selectedRingtone: RingtoneOption {
@@ -36,7 +43,8 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    @Published private(set) var contacts: [CNContact] = []
+    @Published private(set) var contacts: [CachedContact] = []
+    @Published private(set) var isLoadingContacts = false
     @Published private(set) var contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
     @Published private(set) var contactsError: String?
 
@@ -46,21 +54,28 @@ final class AppModel: ObservableObject {
 
     private let hostKey = "manualHost"
     private let portKey = "manualPort"
+    private let simSlotKey = "selectedSimSlot"
     private let callHistoryKey = "recentCallHistory"
     private let contactStore = CNContactStore()
-    private let contactsQueue = DispatchQueue(label: "com.landialer.contacts", qos: .userInitiated)
     private let ringtonePlayer = RingtonePlayer()
     private var ringtoneSuppressedCallId: String?
     private var lastCallState: CallState?
     private var contactsLoadGeneration = 0
     private var contactsRequestInProgress = false
+    private var contactsFetchTask: Task<[CachedContact], Error>?
 
     init() {
         manualHost = UserDefaults.standard.string(forKey: "manualHost") ?? ""
         manualPort = UserDefaults.standard.string(forKey: "manualPort") ?? "8765"
+        let savedSimSlot = UserDefaults.standard.integer(forKey: simSlotKey)
+        selectedSimSlot = (1...2).contains(savedSimSlot) ? savedSimSlot : 1
         selectedRingtone = RingtoneOption(
             rawValue: UserDefaults.standard.string(forKey: "selectedRingtone") ?? ""
         ) ?? .classic
+        if contactsStatusAllowsReading(contactsPermission) {
+            contacts = readCachedContacts()
+        }
+        gateway.selectSim(slot: selectedSimSlot)
         if let savedHistory = UserDefaults.standard.data(forKey: callHistoryKey) {
             do {
                 recentCalls = try JSONDecoder().decode([RecentCallRecord].self, from: savedHistory)
@@ -150,6 +165,13 @@ final class AppModel: ObservableObject {
         dialedSelection = NSRange(location: 0, length: 0)
     }
 
+    func selectSimSlot(_ slot: Int) {
+        guard (1...2).contains(slot) else { return }
+        selectedSimSlot = slot
+        UserDefaults.standard.set(slot, forKey: simSlotKey)
+        gateway.selectSim(slot: slot)
+    }
+
     func placeCall(number: String? = nil) {
         let number = number ?? dialedNumber
         guard !number.isEmpty else { return }
@@ -161,7 +183,7 @@ final class AppModel: ObservableObject {
         let subscriptionId = gateway.hostStatus?.sims.first {
             $0.slotIndex == selectedSimSlot - 1
         }?.subscriptionId
-        gateway.dial(number: number, subscriptionId: subscriptionId)
+        gateway.dial(number: number, simSlot: selectedSimSlot, subscriptionId: subscriptionId)
     }
 
     func requestContactsAccess() {
@@ -183,7 +205,11 @@ final class AppModel: ObservableObject {
                     if granted, self.hasContactsAccess {
                         self.loadContacts()
                     } else {
+                        self.contactsLoadGeneration += 1
+                        self.contactsFetchTask?.cancel()
+                        self.contactsFetchTask = nil
                         self.contacts = []
+                        self.isLoadingContacts = false
                         if let error {
                             self.contactsError = error.localizedDescription
                             print("Contacts permission request failed: \(error)")
@@ -193,7 +219,10 @@ final class AppModel: ObservableObject {
             }
         case .denied, .restricted:
             contactsLoadGeneration += 1
+            contactsFetchTask?.cancel()
+            contactsFetchTask = nil
             contacts = []
+            isLoadingContacts = false
             contactsError = nil
         @unknown default:
             contactsError = "Contacts permission status is unavailable."
@@ -213,7 +242,10 @@ final class AppModel: ObservableObject {
             loadContacts()
         } else {
             contactsLoadGeneration += 1
+            contactsFetchTask?.cancel()
+            contactsFetchTask = nil
             contacts = []
+            isLoadingContacts = false
             contactsError = nil
         }
     }
@@ -349,47 +381,58 @@ final class AppModel: ObservableObject {
         guard hasContactsAccess else { return }
         contactsLoadGeneration += 1
         let loadGeneration = contactsLoadGeneration
-        let keys: [CNKeyDescriptor] = [
-            CNContactGivenNameKey as CNKeyDescriptor,
-            CNContactFamilyNameKey as CNKeyDescriptor,
-            CNContactPhoneNumbersKey as CNKeyDescriptor
-        ]
-        let request = CNContactFetchRequest(keysToFetch: keys)
-        let store = contactStore
-        contactsQueue.async { [weak self] in
+        contactsFetchTask?.cancel()
+        let fetchTask = Task.detached(priority: .userInitiated) {
+            try enumerateCachedContacts()
+        }
+        contactsFetchTask = fetchTask
+        isLoadingContacts = true
+        contactsError = nil
+
+        Task { @MainActor [weak self] in
             do {
-                let permission = CNContactStore.authorizationStatus(for: .contacts)
-                guard contactsStatusAllowsReading(permission) else {
-                    throw ContactsLoadError.permissionChanged
+                let loadedContacts = try await fetchTask.value
+                let currentPermission = CNContactStore.authorizationStatus(for: .contacts)
+                guard let self,
+                      self.contactsLoadGeneration == loadGeneration else { return }
+                guard contactsStatusAllowsReading(currentPermission) else {
+                    self.contactsFetchTask = nil
+                    self.isLoadingContacts = false
+                    self.contacts = []
+                    self.contactsPermission = currentPermission
+                    return
                 }
-                var loadedContacts: [CNContact] = []
-                try store.enumerateContacts(with: request) { contact, _ in
-                    if !contact.phoneNumbers.isEmpty {
-                        loadedContacts.append(contact)
+                self.contactsFetchTask = nil
+                self.isLoadingContacts = false
+                self.contacts.removeAll(keepingCapacity: true)
+                for start in stride(from: 0, to: loadedContacts.count, by: 128) {
+                    guard self.contactsLoadGeneration == loadGeneration else { return }
+                    let end = min(start + 128, loadedContacts.count)
+                    self.contacts.append(contentsOf: loadedContacts[start..<end])
+                    await Task.yield()
+                }
+                self.contactsError = nil
+                self.contactsPermission = currentPermission
+                _ = Task.detached(priority: .utility) {
+                    do {
+                        try persistCachedContacts(loadedContacts)
+                    } catch {
+                        print("Unable to cache contacts: \(error)")
                     }
                 }
-                loadedContacts.sort {
-                    let left = CNContactFormatter.string(from: $0, style: .fullName) ?? $0.givenName
-                    let right = CNContactFormatter.string(from: $1, style: .fullName) ?? $1.givenName
-                    return left.localizedStandardCompare(right) == .orderedAscending
-                }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard self.contactsLoadGeneration == loadGeneration,
-                          self.hasContactsAccess else { return }
-                    self.contacts = loadedContacts
-                    self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
-                    self.contactsError = nil
-                }
+            } catch is CancellationError {
+                return
             } catch {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard self.contactsLoadGeneration == loadGeneration else { return }
+                guard let self,
+                      self.contactsLoadGeneration == loadGeneration else { return }
+                self.contactsFetchTask = nil
+                self.isLoadingContacts = false
+                self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
+                if !self.hasContactsAccess {
                     self.contacts = []
-                    self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
-                    self.contactsError = error.localizedDescription
-                    print("Unable to load contacts: \(error)")
                 }
+                self.contactsError = error.localizedDescription
+                print("Unable to load contacts: \(error)")
             }
         }
     }
@@ -400,6 +443,14 @@ private enum ContactsLoadError: LocalizedError {
 
     var errorDescription: String? {
         "Contacts permission changed while loading. Reopen the Contacts tab to try again."
+    }
+}
+
+private enum ContactsCacheError: LocalizedError {
+    case directoryUnavailable
+
+    var errorDescription: String? {
+        "The contacts cache directory is unavailable."
     }
 }
 
@@ -418,4 +469,100 @@ private func contactsStatusIsLimited(_ status: CNAuthorizationStatus) -> Bool {
         return true
     }
     return false
+}
+
+private func enumerateCachedContacts() throws -> [CachedContact] {
+    let permission = CNContactStore.authorizationStatus(for: .contacts)
+    guard contactsStatusAllowsReading(permission) else {
+        throw ContactsLoadError.permissionChanged
+    }
+
+    let keys: [CNKeyDescriptor] = [
+        CNContactIdentifierKey as CNKeyDescriptor,
+        CNContactGivenNameKey as CNKeyDescriptor,
+        CNContactFamilyNameKey as CNKeyDescriptor,
+        CNContactPhoneNumbersKey as CNKeyDescriptor
+    ]
+    let request = CNContactFetchRequest(keysToFetch: keys)
+    let store = CNContactStore()
+    var contactsByID: [String: CachedContact] = [:]
+    var fingerprints = Set<String>()
+
+    try store.enumerateContacts(with: request) { contact, stop in
+        if Task.isCancelled {
+            stop.pointee = true
+            return
+        }
+
+        var seenNumbers = Set<String>()
+        let phoneNumbers = contact.phoneNumbers.compactMap { labeledValue -> String? in
+            let number = labeledValue.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !number.isEmpty, seenNumbers.insert(number).inserted else { return nil }
+            return number
+        }
+        guard !phoneNumbers.isEmpty else { return }
+
+        let formattedName = CNContactFormatter.string(from: contact, style: .fullName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = [contact.givenName, contact.familyName]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let fullName = [formattedName, fallbackName].compactMap { $0 }.first { !$0.isEmpty }
+            ?? phoneNumbers[0]
+        let normalizedNumbers = phoneNumbers
+            .map { number in String(number.filter { $0.isNumber }) }
+            .sorted()
+        let fingerprint = "\(fullName.lowercased())|\(normalizedNumbers.joined(separator: ","))"
+        guard fingerprints.insert(fingerprint).inserted else { return }
+
+        let initials = String(
+            fullName.split(whereSeparator: { $0.isWhitespace })
+                .prefix(2)
+                .compactMap { $0.first }
+        ).uppercased()
+        let identifier = contact.identifier.isEmpty ? fingerprint : contact.identifier
+        contactsByID[identifier] = CachedContact(
+            id: identifier,
+            fullName: fullName,
+            phoneNumbers: phoneNumbers,
+            initials: initials
+        )
+    }
+    try Task.checkCancellation()
+
+    return contactsByID.values.sorted {
+        let order = $0.fullName.localizedStandardCompare($1.fullName)
+        return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+    }
+}
+
+private func contactsCacheURL() throws -> URL {
+    guard let cacheDirectory = FileManager.default.urls(
+        for: .cachesDirectory,
+        in: .userDomainMask
+    ).first else {
+        throw ContactsCacheError.directoryUnavailable
+    }
+    try FileManager.default.createDirectory(
+        at: cacheDirectory,
+        withIntermediateDirectories: true
+    )
+    return cacheDirectory.appendingPathComponent("landialer-contacts.json")
+}
+
+private func readCachedContacts() -> [CachedContact] {
+    do {
+        let data = try Data(contentsOf: contactsCacheURL())
+        return try JSONDecoder().decode([CachedContact].self, from: data)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        return []
+    } catch {
+        print("Unable to read cached contacts: \(error)")
+        return []
+    }
+}
+
+private func persistCachedContacts(_ contacts: [CachedContact]) throws {
+    let data = try JSONEncoder().encode(contacts)
+    try data.write(to: contactsCacheURL(), options: .atomic)
 }

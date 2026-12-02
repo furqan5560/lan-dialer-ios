@@ -103,17 +103,23 @@ struct AckMissedCalls: Codable {
 
 struct Dial: Codable {
     var number: String
+    var simSlot: Int
     var subscriptionId: Int?
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(number, forKey: .number)
+        try container.encode(simSlot, forKey: .simSlot)
         if let subscriptionId {
             try container.encode(subscriptionId, forKey: .subscriptionId)
         } else {
             try container.encodeNil(forKey: .subscriptionId)
         }
     }
+}
+
+struct SelectSim: Codable {
+    var simSlot: Int
 }
 
 struct Answer: Codable {

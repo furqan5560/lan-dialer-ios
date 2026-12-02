@@ -54,6 +54,16 @@ struct RecentCallsView: View {
                 }
             }
             .navigationTitle("Recent Calls")
+            .scrollContentBackground(.hidden)
+            .toolbarBackground(.hidden, for: .navigationBar)
+        }
+        .background {
+            LinearGradient(
+                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea(.container, edges: .top)
         }
     }
 }

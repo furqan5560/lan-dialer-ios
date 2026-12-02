@@ -15,15 +15,15 @@ struct DialpadView: View {
             let veryCompact = geometry.size.height < 400
             let spacing: CGFloat = veryCompact ? 3 : compact ? 6 : 10
             let rowSpacing: CGFloat = veryCompact ? 2 : compact ? 5 : 8
-            let reservedHeight: CGFloat = veryCompact ? 160 : compact ? 180 : 215
-            let keyHeight = max(28, min(55, (geometry.size.height - reservedHeight) / 4))
+            let reservedHeight: CGFloat = veryCompact ? 164 : compact ? 233 : 258
+            let keyHeight = max(20, min(55, (geometry.size.height - reservedHeight) / 4))
 
             VStack(spacing: spacing) {
                 connectionBar(compact: veryCompact)
                 simSelector(compact: veryCompact)
                 numberEntry(compact: veryCompact)
                 keypad(buttonHeight: keyHeight, rowSpacing: rowSpacing, compact: compact)
-                callButton(compact: veryCompact)
+                actionRow(compact: veryCompact)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, veryCompact ? 3 : 8)
@@ -34,7 +34,7 @@ struct DialpadView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                .ignoresSafeArea()
+                .ignoresSafeArea(.container, edges: .top)
             }
         }
     }
@@ -102,7 +102,8 @@ struct DialpadView: View {
             ForEach(1...2, id: \.self) { slot in
                 let sim = sims.first { $0.slotIndex == slot - 1 }
                 Button {
-                    model.selectedSimSlot = slot
+                    model.selectSimSlot(slot)
+                    UISelectionFeedbackGenerator().selectionChanged()
                 } label: {
                     VStack(spacing: 1) {
                         Text(sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)")
@@ -122,33 +123,14 @@ struct DialpadView: View {
                     tint: model.selectedSimSlot == slot ? .blue : .primary,
                     cornerRadius: 12
                 ))
-                .disabled(sim == nil)
             }
         }
     }
 
     private func numberEntry(compact: Bool) -> some View {
-        HStack(spacing: 10) {
-            DialedNumberField(text: $model.dialedNumber, selection: $model.dialedSelection)
-                .frame(height: compact ? 34 : 48)
-                .accessibilityLabel("Phone number")
-            Button(action: model.deleteDigit) {
-                Image(systemName: "delete.left")
-                    .font(compact ? .body : .title3)
-                    .frame(width: compact ? 36 : 48, height: compact ? 34 : 48)
-                    .foregroundStyle(.primary)
-            }
-            .buttonStyle(GlassButtonStyle(cornerRadius: 15))
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.6)
-                    .onEnded { _ in
-                        model.clearNumber()
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    }
-            )
-            .accessibilityLabel("Delete last digit; hold to clear number")
-        }
-        .padding(.horizontal, 4)
+        DialedNumberField(text: $model.dialedNumber, selection: $model.dialedSelection)
+            .frame(height: compact ? 34 : 48)
+            .accessibilityLabel("Phone number")
     }
 
     private func keypad(buttonHeight: CGFloat, rowSpacing: CGFloat, compact: Bool) -> some View {
@@ -160,7 +142,11 @@ struct DialpadView: View {
                             model.appendDigit(digit)
                         } label: {
                             Text(digit)
-                                .font(.system(size: compact ? 22 : 26, weight: .medium, design: .rounded))
+                                .font(.system(
+                                    size: min(compact ? 22 : 26, max(16, buttonHeight * 0.68)),
+                                    weight: .medium,
+                                    design: .rounded
+                                ))
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: buttonHeight)
@@ -173,19 +159,54 @@ struct DialpadView: View {
         }
     }
 
-    private func callButton(compact: Bool) -> some View {
-        Button {
-            model.placeCall()
-        } label: {
-            Label("Call", systemImage: "phone.fill")
-                .font(.headline)
-                .foregroundStyle(.green)
+    private func actionRow(compact: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button(action: model.deleteDigit) {
+                Image(systemName: "delete.left")
+                    .font(compact ? .body : .title3)
+                    .frame(width: compact ? 46 : 54, height: compact ? 40 : 50)
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(GlassButtonStyle(cornerRadius: 15))
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.6)
+                    .onEnded { _ in
+                        model.clearNumber()
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+            )
+            .accessibilityLabel("Delete last digit; hold to clear number")
+
+            Button {
+                if gateway.phase == .connected {
+                    model.placeCall()
+                } else {
+                    onOpenSettings()
+                }
+            } label: {
+                Label(
+                    gateway.phase == .connected ? "Call" : "Connect to gateway",
+                    systemImage: gateway.phase == .connected ? "phone.fill" : "wifi"
+                )
+                .font(compact ? .subheadline.weight(.semibold) : .headline)
+                .foregroundStyle(gateway.phase == .connected ? Color.green : Color.blue)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
-                .frame(height: compact ? 36 : 50)
+                .frame(height: compact ? 40 : 50)
+            }
+            .buttonStyle(GlassButtonStyle(
+                tint: gateway.phase == .connected ? .green : .blue,
+                cornerRadius: 25
+            ))
+            .disabled(gateway.phase == .connected && model.dialedNumber.isEmpty)
+            .opacity(gateway.phase == .connected && model.dialedNumber.isEmpty ? 0.48 : 1)
+            .accessibilityHint(
+                gateway.phase == .connected
+                    ? "Places a call using the selected SIM"
+                    : "Opens Settings to connect to a gateway"
+            )
         }
-        .buttonStyle(GlassButtonStyle(tint: .green, cornerRadius: 25))
-        .disabled(model.dialedNumber.isEmpty || gateway.phase != .connected)
-        .opacity(model.dialedNumber.isEmpty || gateway.phase != .connected ? 0.48 : 1)
     }
 }
 
