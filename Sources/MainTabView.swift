@@ -83,7 +83,7 @@ struct MainTabView: View {
         case .contacts:
             ContactsView(gateway: gateway)
         case .otps:
-            OtpListView()
+            OtpListView(gateway: gateway)
         case .settings:
             SettingsView(
                 gateway: gateway,
@@ -100,6 +100,7 @@ struct MainTabView: View {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         selectedTab = tab
                     }
+                    model.setOtpTabSelected(tab == .otps)
                 } label: {
                     VStack(spacing: 4) {
                         Capsule()
@@ -132,6 +133,9 @@ struct MainTabView: View {
                         .frame(height: 0.5)
                 }
                 .ignoresSafeArea(edges: .bottom)
+        }
+        .onAppear {
+            model.setOtpTabSelected(selectedTab == .otps)
         }
     }
 

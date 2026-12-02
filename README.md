@@ -2,8 +2,10 @@
 
 LANDialer is a SwiftUI companion for the Android LAN Dialer gateway. It discovers
 `_landialer._tcp` services on the local network or connects to a manually entered
-host and port. OTPs are shown in the app and delivered as local notifications;
-the app does not use APNs or PushKit. The audio/VoIP background declarations
+host and port. Recent SMS messages and locally extracted verification codes are
+synced from the gateway and persisted in the app; optional local notifications
+alert for new messages when the app is backgrounded or another tab is selected.
+The app does not use APNs or PushKit. The audio/VoIP background declarations
 support active call audio; without PushKit, they do not wake the app to deliver
 incoming calls while it is suspended.
 

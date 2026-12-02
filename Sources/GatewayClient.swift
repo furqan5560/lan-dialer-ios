@@ -3,6 +3,7 @@ import Combine
 import CallKit
 import Network
 import UIKit
+import Darwin
 
 enum ConnectionPhase: Equatable {
     case searching
@@ -16,6 +17,8 @@ final class GatewayClient: ObservableObject {
     @Published private(set) var phase: ConnectionPhase = .searching
     @Published private(set) var endpoint: String?
     @Published private(set) var hostStatus: HostStatus?
+    @Published private(set) var isOtpHotspotRestricted = false
+    @Published private(set) var isOnDirectHotspot = false
     @Published private(set) var callState: CallState?
     @Published private(set) var incomingCall: IncomingCall?
     @Published private(set) var ringStatus: RingStatus?
@@ -26,7 +29,10 @@ final class GatewayClient: ObservableObject {
     @Published private(set) var isClientMuted = false
     @Published private(set) var speakerEnabled = true
 
-    var onOtpReceived: ((OtpReceived) -> Void)?
+    var onSmsReceived: ((SyncedSmsItem) -> Void)?
+    var onSmsListReceived: (([SyncedSmsItem]) -> Void)?
+    var onOtpHotspotRestrictionChanged: ((Bool) -> Void)?
+    var onHotspotConnectionChanged: ((Bool) -> Void)?
     var onCallStateChanged: ((CallState?) -> Void)?
     var onCallActionRequested: ((String) -> Void)?
     var onMissedCallsReceived: (([MissedCallRecord]) -> Void)?
@@ -128,6 +134,7 @@ final class GatewayClient: ObservableObject {
         reconnectTask = nil
         targetHost = cleanedHost
         targetPort = port
+        refreshHotspotConnection()
         audioBridge.resolveRemoteHost(cleanedHost)
         endpoint = "\(cleanedHost):\(port)"
         phase = reconnecting ? .reconnecting : .connecting
@@ -227,6 +234,10 @@ final class GatewayClient: ObservableObject {
         send(AckMissedCalls(ids: ids), type: "ack_missed_calls")
     }
 
+    func refreshRecentSms() {
+        send(EmptyPayload(), type: "get_recent_sms")
+    }
+
     private func openSocket() {
         guard let targetHost else {
             scheduleReconnect()
@@ -304,7 +315,10 @@ final class GatewayClient: ObservableObject {
                 @unknown default:
                     continue
                 }
-                phase = .connected
+                if phase != .connected {
+                    phase = .connected
+                    send(EmptyPayload(), type: "get_recent_sms")
+                }
                 reconnectAttempt = 0
                 handle(data)
             }
@@ -344,8 +358,16 @@ final class GatewayClient: ObservableObject {
             case "missed_calls_sync":
                 missedCalls = try decoder.decode(MissedCallsSync.self, from: data).calls
                 onMissedCallsReceived?(missedCalls)
-            case "otp_received":
-                onOtpReceived?(try decoder.decode(OtpReceived.self, from: data))
+            case "sms_received", "otp_received", "sms", "message_received":
+                let item = try decoder.decode(SyncedSmsItem.self, from: data)
+                setOtpHotspotRestricted(false)
+                onSmsReceived?(item)
+            case "sms_list", "otp_list":
+                let items = try decodeSmsList(from: object)
+                setOtpHotspotRestricted(false)
+                onSmsListReceived?(items)
+            case "sms_restricted":
+                setOtpHotspotRestricted(object["reason"] as? String == "hotspot_required")
             case "hello":
                 break
             default:
@@ -353,6 +375,21 @@ final class GatewayClient: ObservableObject {
             }
         } catch {
             print("Ignoring malformed gateway message '\(type)': \(error)")
+        }
+    }
+
+    private func decodeSmsList(from object: [String: Any]) throws -> [SyncedSmsItem] {
+        let rawEntries = object["messages"]
+            ?? object["sms"]
+            ?? object["items"]
+            ?? object["otps"]
+            ?? object["entries"]
+        guard let entries = rawEntries as? [[String: Any]] else {
+            throw GatewayDecodingError.invalidSmsList
+        }
+        return try entries.map { entry in
+            let entryData = try JSONSerialization.data(withJSONObject: entry)
+            return try JSONDecoder().decode(SyncedSmsItem.self, from: entryData)
         }
     }
 
@@ -472,6 +509,7 @@ final class GatewayClient: ObservableObject {
     }
 
     private func networkPathChanged(isAvailable: Bool) {
+        refreshHotspotConnection()
         let becameAvailable = hasObservedNetworkPath && isAvailable && !networkAvailable
         hasObservedNetworkPath = true
         networkAvailable = isAvailable
@@ -481,6 +519,54 @@ final class GatewayClient: ObservableObject {
         } else if phase == .connected {
             verifyOrReconnect()
         }
+    }
+
+    private func refreshHotspotConnection() {
+        let isHotspot = isDirectHotspotLink()
+        guard isHotspot != isOnDirectHotspot else { return }
+        isOnDirectHotspot = isHotspot
+        onHotspotConnectionChanged?(isHotspot)
+    }
+
+    private func setOtpHotspotRestricted(_ isRestricted: Bool) {
+        guard isOtpHotspotRestricted != isRestricted else { return }
+        isOtpHotspotRestricted = isRestricted
+        onOtpHotspotRestrictionChanged?(isRestricted)
+    }
+
+    private func isDirectHotspotLink() -> Bool {
+        if targetHost == "192.168.43.1" || targetHost == "192.168.137.1" {
+            return true
+        }
+
+        var firstInterface: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&firstInterface) == 0 else {
+            print("Unable to inspect network interfaces for hotspot status")
+            return false
+        }
+        defer { freeifaddrs(firstInterface) }
+
+        var currentInterface = firstInterface
+        while let interface = currentInterface?.pointee {
+            if String(cString: interface.ifa_name) == "bridge100" {
+                return true
+            }
+            if let address = interface.ifa_addr,
+               address.pointee.sa_family == sa_family_t(AF_INET) {
+                let ipv4Address = unsafeBitCast(address.pointee, to: sockaddr_in.self)
+                let hostAddress = UInt32(bigEndian: ipv4Address.sin_addr.s_addr)
+                let firstOctet = (hostAddress >> 24) & 0xff
+                let secondOctet = (hostAddress >> 16) & 0xff
+                let thirdOctet = (hostAddress >> 8) & 0xff
+                if (firstOctet == 172 && secondOctet == 20 && thirdOctet == 10)
+                    || (firstOctet == 192 && secondOctet == 168
+                        && (thirdOctet == 43 || thirdOctet == 137)) {
+                    return true
+                }
+            }
+            currentInterface = interface.ifa_next
+        }
+        return false
     }
 
     private func verifyOrReconnect() {
@@ -530,3 +616,9 @@ final class GatewayClient: ObservableObject {
 private enum GatewayEncodingError: Error {
     case invalidPayload
 }
+
+private enum GatewayDecodingError: Error {
+    case invalidSmsList
+}
+
+private struct EmptyPayload: Encodable {}

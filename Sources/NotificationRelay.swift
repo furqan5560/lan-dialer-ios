@@ -38,21 +38,36 @@ final class NotificationRelay: NSObject, ObservableObject {
         }
     }
 
-    func schedule(for otp: OtpReceived) {
-        let content = UNMutableNotificationContent()
-        content.title = otp.sender
-        content.body = "Your verification code is \(otp.code)"
-        content.categoryIdentifier = categoryIdentifier
-        content.userInfo[codeKey] = otp.code
+    func schedule(for item: SyncedSmsItem) {
+        Task {
+            let settings = await center.notificationSettings()
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                    || settings.authorizationStatus == .ephemeral else {
+                return
+            }
 
-        let request = UNNotificationRequest(
-            identifier: "otp-\(otp.id)",
-            content: content,
-            trigger: nil
-        )
-        center.add(request) { error in
-            if let error {
-                print("Unable to schedule OTP notification: \(error)")
+            let content = UNMutableNotificationContent()
+            content.title = "SMS from \(item.sender)"
+            content.body = item.body.isEmpty
+                ? (item.extractedCode.map { "Verification code: \($0)" } ?? "A new message arrived.")
+                : item.body
+            if item.extractedCode != nil {
+                content.categoryIdentifier = categoryIdentifier
+            }
+            if let code = item.extractedCode {
+                content.userInfo[codeKey] = code
+            }
+
+            let request = UNNotificationRequest(
+                identifier: "sms-\(item.id)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request) { error in
+                if let error {
+                    print("Unable to schedule OTP notification: \(error)")
+                }
             }
         }
     }

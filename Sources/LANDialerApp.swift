@@ -13,6 +13,7 @@ struct LANDialerApp: App {
                     if phase == .active {
                         model.refreshContactsPermission()
                     }
+                    model.setApplicationActive(phase == .active)
                     model.gateway.setAppActive(phase == .active)
                 }
         }

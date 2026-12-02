@@ -143,18 +143,77 @@ struct CancelRing: Codable {
     var reason: String
 }
 
-struct OtpReceived: Codable, Identifiable {
+struct SyncedSmsItem: Codable, Identifiable, Equatable {
     var id: String
     var sender: String
-    var code: String
     var body: String
-    var simSlot: Int
-    var timestampMs: Int64
+    var timestamp: Date
+    var extractedCode: String?
+    var isRead: Bool
+    var simSlot: Int?
 
-    var receivedAt: Date {
-        Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1_000)
+    private enum CodingKeys: String, CodingKey {
+        case id, sender, body, timestamp, timestampMs, extractedCode, code, isOtp, isRead, simSlot
+    }
+
+    init(
+        id: String,
+        sender: String,
+        body: String,
+        timestamp: Date,
+        extractedCode: String? = nil,
+        isRead: Bool = false,
+        simSlot: Int? = nil
+    ) {
+        self.id = id
+        self.sender = sender
+        self.body = body
+        self.timestamp = timestamp
+        self.extractedCode = extractedCode
+        self.isRead = isRead
+        self.simSlot = simSlot
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sender = try container.decodeIfPresent(String.self, forKey: .sender) ?? "Unknown sender"
+        body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+        if let extractedCode = try container.decodeIfPresent(String.self, forKey: .extractedCode) {
+            self.extractedCode = extractedCode
+        } else {
+            extractedCode = try container.decodeIfPresent(String.self, forKey: .code)
+        }
+        isRead = try container.decodeIfPresent(Bool.self, forKey: .isRead) ?? false
+        simSlot = try container.decodeIfPresent(Int.self, forKey: .simSlot)
+
+        if let timestampMs = try container.decodeIfPresent(Int64.self, forKey: .timestampMs) {
+            timestamp = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1_000)
+        } else if let rawTimestamp = try? container.decode(Double.self, forKey: .timestamp) {
+            let seconds = rawTimestamp > 10_000_000_000 ? rawTimestamp / 1_000 : rawTimestamp
+            timestamp = Date(timeIntervalSince1970: seconds)
+        } else if let timestampString = try? container.decode(String.self, forKey: .timestamp),
+                  let parsedDate = ISO8601DateFormatter().date(from: timestampString) {
+            timestamp = parsedDate
+        } else {
+            timestamp = Date()
+        }
+
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(sender, forKey: .sender)
+        try container.encode(body, forKey: .body)
+        try container.encode(Int64(timestamp.timeIntervalSince1970 * 1_000), forKey: .timestampMs)
+        try container.encodeIfPresent(extractedCode, forKey: .extractedCode)
+        try container.encode(isRead, forKey: .isRead)
+        try container.encodeIfPresent(simSlot, forKey: .simSlot)
     }
 }
+
+typealias OtpRecord = SyncedSmsItem
 
 struct DiscoveredHost: Identifiable, Hashable {
     var id: String { "\(name).\(domain):\(port)" }

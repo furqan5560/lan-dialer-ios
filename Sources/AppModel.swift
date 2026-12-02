@@ -24,7 +24,11 @@ final class AppModel: ObservableObject {
     let discovery = LANDiscovery()
     let notifications = NotificationRelay()
 
-    @Published private(set) var otps: [OtpReceived] = []
+    @Published private(set) var smsItems: [SyncedSmsItem] = []
+    @Published private(set) var isAppActive = true
+    @Published private(set) var isOtpTabSelected = false
+    @Published private(set) var isOtpHotspotRestricted = false
+    @Published private(set) var isOnDirectHotspot = false
     @Published private(set) var recentCalls: [RecentCallRecord] = []
     @Published var dialedNumber = ""
     @Published var dialedSelection: NSRange?
@@ -56,6 +60,8 @@ final class AppModel: ObservableObject {
     private let portKey = "manualPort"
     private let simSlotKey = "selectedSimSlot"
     private let callHistoryKey = "recentCallHistory"
+    private let smsHistoryKey = "syncedSmsHistory"
+    private let legacyOtpHistoryKey = "otpHistory"
     private let contactStore = CNContactStore()
     private let ringtonePlayer = RingtonePlayer()
     private var ringtoneSuppressedCallId: String?
@@ -83,9 +89,32 @@ final class AppModel: ObservableObject {
                 print("Saved call history could not be decoded: \(error)")
             }
         }
-        gateway.onOtpReceived = { [weak self] otp in
-            self?.receive(otp)
+        if let savedSms = UserDefaults.standard.data(forKey: smsHistoryKey)
+            ?? UserDefaults.standard.data(forKey: legacyOtpHistoryKey) {
+            do {
+                smsItems = try JSONDecoder().decode([SyncedSmsItem].self, from: savedSms)
+                if UserDefaults.standard.data(forKey: smsHistoryKey) == nil {
+                    saveSmsHistory()
+                    UserDefaults.standard.removeObject(forKey: legacyOtpHistoryKey)
+                }
+            } catch {
+                print("Saved SMS history could not be decoded: \(error)")
+            }
         }
+        gateway.onSmsReceived = { [weak self] item in
+            self?.receive(item, shouldNotify: true)
+        }
+        gateway.onSmsListReceived = { [weak self] items in
+            self?.mergeSmsHistory(items)
+        }
+        gateway.onOtpHotspotRestrictionChanged = { [weak self] isRestricted in
+            self?.isOtpHotspotRestricted = isRestricted
+        }
+        gateway.onHotspotConnectionChanged = { [weak self] isOnHotspot in
+            self?.isOnDirectHotspot = isOnHotspot
+        }
+        isOtpHotspotRestricted = gateway.isOtpHotspotRestricted
+        isOnDirectHotspot = gateway.isOnDirectHotspot
         gateway.onCallStateChanged = { [weak self] call in
             guard let self else { return }
             self.recordCallState(call)
@@ -250,15 +279,196 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func copy(_ otp: OtpReceived) {
-        UIPasteboard.general.string = otp.code
+    func setApplicationActive(_ active: Bool) {
+        isAppActive = active
     }
 
-    private func receive(_ otp: OtpReceived) {
-        otps.removeAll { $0.id == otp.id }
-        otps.insert(otp, at: 0)
-        otps = Array(otps.prefix(20))
-        notifications.schedule(for: otp)
+    func setOtpTabSelected(_ selected: Bool) {
+        isOtpTabSelected = selected
+    }
+
+    func copy(_ item: SyncedSmsItem) {
+        guard let code = item.extractedCode, !code.isEmpty else { return }
+        UIPasteboard.general.string = code
+        markSmsRead(item)
+    }
+
+    func markSmsRead(_ item: SyncedSmsItem) {
+        guard let index = smsItems.firstIndex(where: { $0.id == item.id }) else { return }
+        smsItems[index].isRead = true
+        saveSmsHistory()
+    }
+
+    func clearSmsHistory() {
+        smsItems = []
+        UserDefaults.standard.removeObject(forKey: smsHistoryKey)
+        UserDefaults.standard.removeObject(forKey: legacyOtpHistoryKey)
+    }
+
+    private func receive(_ entry: SyncedSmsItem, shouldNotify: Bool) {
+        let item = normalizedSmsItem(entry)
+        let isNew = upsertSmsItem(item)
+        saveSmsHistory()
+        if shouldNotify && isNew && (!isAppActive || !isOtpTabSelected) {
+            notifications.schedule(for: item)
+        }
+    }
+
+    private func mergeSmsHistory(_ entries: [SyncedSmsItem]) {
+        for entry in entries {
+            _ = upsertSmsItem(normalizedSmsItem(entry))
+        }
+        saveSmsHistory()
+    }
+
+    private func normalizedSmsItem(_ entry: SyncedSmsItem) -> SyncedSmsItem {
+        var item = entry
+        if item.extractedCode?.isEmpty != false {
+            item.extractedCode = extractVerificationCode(from: item.body)
+        }
+        return item
+    }
+
+    private func extractVerificationCode(from body: String) -> String? {
+        let text = body as NSString
+        let candidates = regularExpressionMatches(
+            pattern: #"(?<![0-9])[0-9]{4,8}(?![0-9])"#,
+            in: body
+        )
+        let dateRanges = regularExpressionMatches(
+            pattern: #"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?!\d)"#,
+            in: body
+        )
+        let verificationPattern = #"(?i)\b(?:otp|verification|verify|code|passcode|pin|security|login|authentication|one[- ]time)\b"#
+        let financialPattern = #"(?i)\b(?:amount|price|balance|total|cost|payment|paid|refund|transfer|fee|due|usd|eur|gbp|dollars?|cents?)\b|[$€£¥]"#
+        let dateContextPattern = #"(?i)\b(?:date|dated|year|time|expires?|expiry|valid until|born)\b"#
+
+        var valid: [(code: String, hasVerificationContext: Bool)] = []
+        for match in candidates {
+            guard !dateRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+                  !isAdjacentToDateSeparator(match.range, in: text) else {
+                continue
+            }
+
+            let contextStart = max(0, match.range.location - 48)
+            let contextEnd = min(text.length, NSMaxRange(match.range) + 48)
+            let contextRange = NSRange(location: contextStart, length: contextEnd - contextStart)
+            let verificationDistance = nearestMatchDistance(
+                pattern: verificationPattern,
+                to: match.range,
+                in: body,
+                searchRange: contextRange
+            )
+            let financialDistance = nearestMatchDistance(
+                pattern: financialPattern,
+                to: match.range,
+                in: body,
+                searchRange: contextRange
+            )
+            let dateDistance = nearestMatchDistance(
+                pattern: dateContextPattern,
+                to: match.range,
+                in: body,
+                searchRange: contextRange
+            )
+            let hasVerificationContext = verificationDistance != nil
+            if let dateDistance, dateDistance <= 10 {
+                continue
+            }
+            if let financialDistance {
+                guard let verificationDistance, verificationDistance < financialDistance else {
+                    continue
+                }
+            }
+
+            valid.append((text.substring(with: match.range), hasVerificationContext))
+        }
+
+        let contextual = valid.filter { $0.hasVerificationContext }
+        if contextual.count == 1 {
+            return contextual[0].code
+        }
+        guard contextual.isEmpty, valid.count == 1 else { return nil }
+        return valid[0].code
+    }
+
+    private func regularExpressionMatches(pattern: String, in text: String) -> [NSTextCheckingResult] {
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return expression.matches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    private func nearestMatchDistance(
+        pattern: String,
+        to target: NSRange,
+        in text: String,
+        searchRange: NSRange
+    ) -> Int? {
+        regularExpressionMatches(pattern: pattern, in: text)
+            .filter { NSIntersectionRange($0.range, searchRange).length > 0 }
+            .map { match in
+                if NSMaxRange(match.range) < target.location {
+                    return target.location - NSMaxRange(match.range)
+                }
+                if NSMaxRange(target) < match.range.location {
+                    return match.range.location - NSMaxRange(target)
+                }
+                return 0
+            }
+            .min()
+    }
+
+    private func isAdjacentToDateSeparator(_ range: NSRange, in text: NSString) -> Bool {
+        let separators: Set<String> = ["-", "/", "."]
+        if range.location > 1,
+           separators.contains(text.substring(with: NSRange(location: range.location - 1, length: 1))),
+           isASCIIDigit(text.character(at: range.location - 2)) {
+            return true
+        }
+        let end = NSMaxRange(range)
+        if end + 1 < text.length,
+           separators.contains(text.substring(with: NSRange(location: end, length: 1))),
+           isASCIIDigit(text.character(at: end + 1)) {
+            return true
+        }
+        return false
+    }
+
+    private func isASCIIDigit(_ character: unichar) -> Bool {
+        (48...57).contains(character)
+    }
+
+    @discardableResult
+    private func upsertSmsItem(_ item: SyncedSmsItem) -> Bool {
+        let index = smsItems.firstIndex {
+            $0.id == item.id
+                || ($0.sender == item.sender
+                    && abs($0.timestamp.timeIntervalSince(item.timestamp)) < 1
+                    && $0.body == item.body)
+        }
+        if let index {
+            var updated = item
+            updated.isRead = smsItems[index].isRead || item.isRead
+            if updated.extractedCode == nil {
+                updated.extractedCode = smsItems[index].extractedCode
+            }
+            smsItems[index] = updated
+            smsItems.sort { $0.timestamp > $1.timestamp }
+            return false
+        }
+        smsItems.append(item)
+        smsItems.sort { $0.timestamp > $1.timestamp }
+        if smsItems.count > 100 {
+            smsItems = Array(smsItems.prefix(100))
+        }
+        return true
+    }
+
+    private func saveSmsHistory() {
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(smsItems), forKey: smsHistoryKey)
+        } catch {
+            print("Unable to save SMS history: \(error)")
+        }
     }
 
     private func recordCallState(_ state: CallState?) {
