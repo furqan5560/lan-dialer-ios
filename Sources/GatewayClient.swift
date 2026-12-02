@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CallKit
+import Network
 import UIKit
 
 enum ConnectionPhase: Equatable {
@@ -44,6 +45,11 @@ final class GatewayClient: ObservableObject {
     private var announcedAudioPort: Int?
     private let audioBridge = UDPCallAudioBridge()
     private var callKitUUIDByCallId: [String: UUID] = [:]
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "com.landialer.gateway-reachability")
+    private var networkAvailable = false
+    private var hasObservedNetworkPath = false
+    private var backgroundTaskID = UIBackgroundTaskIdentifier.invalid
 
     init() {
         callKitManager.onAnswer = { [weak self] uuid in
@@ -94,17 +100,31 @@ final class GatewayClient: ObservableObject {
                 self.sendHello()
             }
         }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.networkPathChanged(isAvailable: path.status == .satisfied)
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
     }
 
-    func connect(host: String, port: Int, reconnecting: Bool = false) {
+    func connect(host: String, port: Int, reconnecting: Bool = false, force: Bool = false) {
         let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedHost.isEmpty, (1...65_535).contains(port) else {
             print("Invalid gateway endpoint: \(cleanedHost):\(port)")
             return
         }
 
-        clearCallState()
+        if !force, targetHost == cleanedHost, targetPort == port,
+           (socket != nil || reconnectTask != nil),
+           (phase == .connected || phase == .connecting || phase == .reconnecting) {
+            return
+        }
+        if targetHost != cleanedHost || targetPort != port {
+            clearCallState()
+        }
         reconnectTask?.cancel()
+        reconnectTask = nil
         targetHost = cleanedHost
         targetPort = port
         audioBridge.resolveRemoteHost(cleanedHost)
@@ -119,7 +139,16 @@ final class GatewayClient: ObservableObject {
             phase = .searching
             return
         }
-        connect(host: targetHost, port: targetPort)
+        connect(host: targetHost, port: targetPort, force: true)
+    }
+
+    func setAppActive(_ active: Bool) {
+        if active {
+            endBackgroundTask()
+            verifyOrReconnect()
+        } else {
+            beginBackgroundTask()
+        }
     }
 
     func dial(number: String, subscriptionId: Int?) {
@@ -210,7 +239,7 @@ final class GatewayClient: ObservableObject {
         let newSocket = URLSession.shared.webSocketTask(with: url)
         socket = newSocket
         newSocket.resume()
-        phase = .connected
+        reconnectTask = nil
         sendHello()
 
         receiveTask = Task { [weak self, weak newSocket] in
@@ -235,9 +264,14 @@ final class GatewayClient: ObservableObject {
             }
             object["type"] = type
             let data = try JSONSerialization.data(withJSONObject: object)
-            socket.send(.string(String(decoding: data, as: UTF8.self))) { error in
+            let currentGeneration = generation
+            socket.send(.string(String(decoding: data, as: UTF8.self))) { [weak self] error in
                 if let error {
                     print("WebSocket send failed: \(error)")
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+                    }
                 }
             }
         } catch {
@@ -258,6 +292,8 @@ final class GatewayClient: ObservableObject {
                 @unknown default:
                     continue
                 }
+                phase = .connected
+                reconnectAttempt = 0
                 handle(data)
             }
         } catch {
@@ -393,14 +429,14 @@ final class GatewayClient: ObservableObject {
             } catch {
                 guard generation == self.generation, !Task.isCancelled else { return }
                 print("WebSocket keep-alive failed: \(error)")
-                scheduleReconnect()
+                scheduleReconnect(ifCurrentGeneration: generation)
                 return
             }
         }
     }
 
-    private func scheduleReconnect() {
-        clearCallState()
+    private func scheduleReconnect(ifCurrentGeneration expectedGeneration: Int? = nil) {
+        guard expectedGeneration == nil || expectedGeneration == generation else { return }
         guard reconnectTask == nil || reconnectTask?.isCancelled == true else { return }
         generation += 1
         receiveTask?.cancel()
@@ -409,8 +445,7 @@ final class GatewayClient: ObservableObject {
         socket = nil
         phase = .reconnecting
 
-        let delays: [UInt64] = [1, 2, 5]
-        let delay = delays[min(reconnectAttempt, delays.count - 1)]
+        let delay = min(30, 1 << min(reconnectAttempt, 5))
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
             do {
@@ -422,6 +457,61 @@ final class GatewayClient: ObservableObject {
                 return
             }
         }
+    }
+
+    private func networkPathChanged(isAvailable: Bool) {
+        let becameAvailable = hasObservedNetworkPath && isAvailable && !networkAvailable
+        hasObservedNetworkPath = true
+        networkAvailable = isAvailable
+        guard isAvailable, targetHost != nil else { return }
+        if becameAvailable || (socket == nil && phase == .reconnecting) {
+            reconnectImmediately()
+        } else if phase == .connected {
+            verifyOrReconnect()
+        }
+    }
+
+    private func verifyOrReconnect() {
+        guard networkAvailable, targetHost != nil else { return }
+        guard let socket else {
+            reconnectImmediately()
+            return
+        }
+        guard phase == .connected else { return }
+        let currentGeneration = generation
+        socket.sendPing { [weak self] error in
+            guard let error else { return }
+            print("WebSocket verification failed: \(error)")
+            Task { @MainActor [weak self] in
+                self?.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+            }
+        }
+    }
+
+    private func reconnectImmediately() {
+        guard targetHost != nil else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        phase = .reconnecting
+        openSocket()
+    }
+
+    private func beginBackgroundTask() {
+        guard backgroundTaskID == .invalid, targetHost != nil else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "GatewayKeepAlive") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
+        if backgroundTaskID == .invalid {
+            print("Unable to begin a background task for the gateway connection")
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
     }
 }
 

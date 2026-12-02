@@ -40,13 +40,20 @@ final class AppModel: ObservableObject {
     @Published private(set) var contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
     @Published private(set) var contactsError: String?
 
+    var hasContactsAccess: Bool {
+        contactsStatusAllowsReading(contactsPermission)
+    }
+
     private let hostKey = "manualHost"
     private let portKey = "manualPort"
     private let callHistoryKey = "recentCallHistory"
     private let contactStore = CNContactStore()
+    private let contactsQueue = DispatchQueue(label: "com.landialer.contacts", qos: .userInitiated)
     private let ringtonePlayer = RingtonePlayer()
     private var ringtoneSuppressedCallId: String?
     private var lastCallState: CallState?
+    private var contactsLoadGeneration = 0
+    private var contactsRequestInProgress = false
 
     init() {
         manualHost = UserDefaults.standard.string(forKey: "manualHost") ?? ""
@@ -109,7 +116,7 @@ final class AppModel: ObservableObject {
         }
         UserDefaults.standard.set(manualHost, forKey: hostKey)
         UserDefaults.standard.set(manualPort, forKey: portKey)
-        gateway.connect(host: manualHost, port: port)
+        gateway.connect(host: manualHost, port: port, force: true)
     }
 
     func connect(to host: DiscoveredHost) {
@@ -117,7 +124,7 @@ final class AppModel: ObservableObject {
         manualPort = String(host.port)
         UserDefaults.standard.set(manualHost, forKey: hostKey)
         UserDefaults.standard.set(manualPort, forKey: portKey)
-        gateway.connect(host: host.host, port: host.port)
+        gateway.connect(host: host.host, port: host.port, force: true)
     }
 
     func appendDigit(_ digit: String) {
@@ -160,26 +167,54 @@ final class AppModel: ObservableObject {
     func requestContactsAccess() {
         contactsError = nil
         contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
-        switch contactsPermission {
-        case .authorized:
+        if hasContactsAccess {
             loadContacts()
+            return
+        }
+        switch contactsPermission {
         case .notDetermined:
+            guard !contactsRequestInProgress else { return }
+            contactsRequestInProgress = true
             contactStore.requestAccess(for: .contacts) { [weak self] granted, error in
-                DispatchQueue.main.async {
+                Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.contactsRequestInProgress = false
                     self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
-                    if granted {
+                    if granted, self.hasContactsAccess {
                         self.loadContacts()
-                    } else if let error {
-                        self.contactsError = error.localizedDescription
-                        print("Contacts permission request failed: \(error)")
+                    } else {
+                        self.contacts = []
+                        if let error {
+                            self.contactsError = error.localizedDescription
+                            print("Contacts permission request failed: \(error)")
+                        }
                     }
                 }
             }
         case .denied, .restricted:
+            contactsLoadGeneration += 1
             contacts = []
+            contactsError = nil
         @unknown default:
             contactsError = "Contacts permission status is unavailable."
+        }
+    }
+
+    func refreshContactsPermission() {
+        let currentPermission = CNContactStore.authorizationStatus(for: .contacts)
+        if currentPermission == contactsPermission {
+            if hasContactsAccess, contactsStatusIsLimited(currentPermission) {
+                loadContacts()
+            }
+            return
+        }
+        contactsPermission = currentPermission
+        if hasContactsAccess {
+            loadContacts()
+        } else {
+            contactsLoadGeneration += 1
+            contacts = []
+            contactsError = nil
         }
     }
 
@@ -311,6 +346,9 @@ final class AppModel: ObservableObject {
     }
 
     private func loadContacts() {
+        guard hasContactsAccess else { return }
+        contactsLoadGeneration += 1
+        let loadGeneration = contactsLoadGeneration
         let keys: [CNKeyDescriptor] = [
             CNContactGivenNameKey as CNKeyDescriptor,
             CNContactFamilyNameKey as CNKeyDescriptor,
@@ -318,8 +356,12 @@ final class AppModel: ObservableObject {
         ]
         let request = CNContactFetchRequest(keysToFetch: keys)
         let store = contactStore
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        contactsQueue.async { [weak self] in
             do {
+                let permission = CNContactStore.authorizationStatus(for: .contacts)
+                guard contactsStatusAllowsReading(permission) else {
+                    throw ContactsLoadError.permissionChanged
+                }
                 var loadedContacts: [CNContact] = []
                 try store.enumerateContacts(with: request) { contact, _ in
                     if !contact.phoneNumbers.isEmpty {
@@ -331,20 +373,49 @@ final class AppModel: ObservableObject {
                     let right = CNContactFormatter.string(from: $1, style: .fullName) ?? $1.givenName
                     return left.localizedStandardCompare(right) == .orderedAscending
                 }
-                DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self else { return }
+                    guard self.contactsLoadGeneration == loadGeneration,
+                          self.hasContactsAccess else { return }
                     self.contacts = loadedContacts
-                    self.contactsPermission = .authorized
+                    self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
                     self.contactsError = nil
                 }
             } catch {
-                DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self else { return }
+                    guard self.contactsLoadGeneration == loadGeneration else { return }
                     self.contacts = []
+                    self.contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
                     self.contactsError = error.localizedDescription
                     print("Unable to load contacts: \(error)")
                 }
             }
         }
     }
+}
+
+private enum ContactsLoadError: LocalizedError {
+    case permissionChanged
+
+    var errorDescription: String? {
+        "Contacts permission changed while loading. Reopen the Contacts tab to try again."
+    }
+}
+
+private func contactsStatusAllowsReading(_ status: CNAuthorizationStatus) -> Bool {
+    if status == .authorized {
+        return true
+    }
+    if #available(iOS 18.0, *), status == .limited {
+        return true
+    }
+    return false
+}
+
+private func contactsStatusIsLimited(_ status: CNAuthorizationStatus) -> Bool {
+    if #available(iOS 18.0, *), status == .limited {
+        return true
+    }
+    return false
 }

@@ -10,31 +10,39 @@ struct DialpadView: View {
     private let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]]
 
     var body: some View {
-        VStack(spacing: 10) {
-            connectionBar
-            simSelector
-            numberEntry
-            keypad
-            callButton
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            LinearGradient(
-                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+        GeometryReader { geometry in
+            let compact = geometry.size.height < 620
+            let veryCompact = geometry.size.height < 400
+            let spacing: CGFloat = veryCompact ? 3 : compact ? 6 : 10
+            let rowSpacing: CGFloat = veryCompact ? 2 : compact ? 5 : 8
+            let reservedHeight: CGFloat = veryCompact ? 160 : compact ? 180 : 215
+            let keyHeight = max(28, min(55, (geometry.size.height - reservedHeight) / 4))
+
+            VStack(spacing: spacing) {
+                connectionBar(compact: veryCompact)
+                simSelector(compact: veryCompact)
+                numberEntry(compact: veryCompact)
+                keypad(buttonHeight: keyHeight, rowSpacing: rowSpacing, compact: compact)
+                callButton(compact: veryCompact)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, veryCompact ? 3 : 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                LinearGradient(
+                    colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+            }
         }
     }
 
-    private var connectionBar: some View {
+    private func connectionBar(compact: Bool) -> some View {
         HStack(spacing: 10) {
             Text("LANDialer")
-                .font(.title3.weight(.bold))
+                .font(compact ? .headline.weight(.bold) : .title3.weight(.bold))
             Spacer(minLength: 4)
             Menu {
                 if discovery.hosts.isEmpty {
@@ -80,7 +88,7 @@ struct DialpadView: View {
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
                     .font(.headline)
-                    .frame(width: 42, height: 42)
+                    .frame(width: compact ? 36 : 42, height: compact ? 36 : 42)
                     .foregroundStyle(.primary)
             }
             .buttonStyle(GlassButtonStyle(cornerRadius: 22))
@@ -88,7 +96,7 @@ struct DialpadView: View {
         }
     }
 
-    private var simSelector: some View {
+    private func simSelector(compact: Bool) -> some View {
         let sims = gateway.hostStatus?.sims ?? []
         return HStack(spacing: 8) {
             ForEach(1...2, id: \.self) { slot in
@@ -107,7 +115,7 @@ struct DialpadView: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 38)
+                    .frame(height: compact ? 26 : 38)
                     .foregroundStyle(.primary)
                 }
                 .buttonStyle(GlassButtonStyle(
@@ -119,15 +127,15 @@ struct DialpadView: View {
         }
     }
 
-    private var numberEntry: some View {
+    private func numberEntry(compact: Bool) -> some View {
         HStack(spacing: 10) {
             DialedNumberField(text: $model.dialedNumber, selection: $model.dialedSelection)
-                .frame(height: 48)
+                .frame(height: compact ? 34 : 48)
                 .accessibilityLabel("Phone number")
             Button(action: model.deleteDigit) {
                 Image(systemName: "delete.left")
-                    .font(.title3)
-                    .frame(width: 48, height: 48)
+                    .font(compact ? .body : .title3)
+                    .frame(width: compact ? 36 : 48, height: compact ? 34 : 48)
                     .foregroundStyle(.primary)
             }
             .buttonStyle(GlassButtonStyle(cornerRadius: 15))
@@ -143,19 +151,19 @@ struct DialpadView: View {
         .padding(.horizontal, 4)
     }
 
-    private var keypad: some View {
-        VStack(spacing: 8) {
+    private func keypad(buttonHeight: CGFloat, rowSpacing: CGFloat, compact: Bool) -> some View {
+        VStack(spacing: rowSpacing) {
             ForEach(rows.indices, id: \.self) { rowIndex in
-                HStack(spacing: 12) {
+                HStack(spacing: compact ? 8 : 12) {
                     ForEach(rows[rowIndex], id: \.self) { digit in
                         Button {
                             model.appendDigit(digit)
                         } label: {
                             Text(digit)
-                                .font(.system(size: 26, weight: .medium, design: .rounded))
+                                .font(.system(size: compact ? 22 : 26, weight: .medium, design: .rounded))
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 55)
+                                .frame(height: buttonHeight)
                         }
                         .buttonStyle(GlassButtonStyle(cornerRadius: 32))
                         .accessibilityLabel(digit)
@@ -165,7 +173,7 @@ struct DialpadView: View {
         }
     }
 
-    private var callButton: some View {
+    private func callButton(compact: Bool) -> some View {
         Button {
             model.placeCall()
         } label: {
@@ -173,7 +181,7 @@ struct DialpadView: View {
                 .font(.headline)
                 .foregroundStyle(.green)
                 .frame(maxWidth: .infinity)
-                .frame(height: 50)
+                .frame(height: compact ? 36 : 50)
         }
         .buttonStyle(GlassButtonStyle(tint: .green, cornerRadius: 25))
         .disabled(model.dialedNumber.isEmpty || gateway.phase != .connected)

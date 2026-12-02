@@ -22,43 +22,50 @@ struct ContactsView: View {
     var body: some View {
         NavigationStack {
             Group {
-                switch model.contactsPermission {
-                case .authorized:
+                if model.hasContactsAccess {
                     contactsList
-                case .denied, .restricted:
-                    permissionMessage(
-                        title: "Contacts access is off",
-                        detail: "Allow access in Settings to browse contacts and choose a number to dial."
-                    ) {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            openURL(url)
-                        }
-                    } label: {
-                        Label("Open Settings", systemImage: "gearshape")
-                    }
-                case .notDetermined:
-                    permissionMessage(
-                        title: "Dial from your contacts",
-                        detail: "Contacts are only read when you open this tab. Choose a number to place a call through your connected gateway."
-                    ) {
-                        model.requestContactsAccess()
-                    } label: {
-                        Label("Allow Contacts", systemImage: "person.crop.circle.badge.plus")
-                    }
-                @unknown default:
-                    permissionMessage(
-                        title: "Contacts unavailable",
-                        detail: "The current contacts permission status could not be determined."
-                    ) {
-                        model.requestContactsAccess()
-                    } label: {
-                        Label("Check Permission", systemImage: "arrow.clockwise")
-                    }
+                } else {
+                    permissionContent
                 }
             }
             .navigationTitle("Contacts")
             .searchable(text: $searchText, prompt: "Search contacts")
             .onAppear(perform: model.requestContactsAccess)
+        }
+    }
+
+    @ViewBuilder
+    private var permissionContent: some View {
+        switch model.contactsPermission {
+        case .denied, .restricted:
+            permissionMessage(
+                title: "Contacts access is off",
+                detail: "Allow access in Settings to browse contacts and choose a number to dial."
+            ) {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            } label: {
+                Label("Open Settings", systemImage: "gearshape")
+            }
+        case .notDetermined:
+            permissionMessage(
+                title: "Dial from your contacts",
+                detail: "Contacts are only read when you open this tab. Choose a number to place a call through your connected gateway."
+            ) {
+                model.requestContactsAccess()
+            } label: {
+                Label("Allow Contacts", systemImage: "person.crop.circle.badge.plus")
+            }
+        default:
+            permissionMessage(
+                title: "Contacts unavailable",
+                detail: "The current contacts permission status could not be determined."
+            ) {
+                model.requestContactsAccess()
+            } label: {
+                Label("Check Permission", systemImage: "arrow.clockwise")
+            }
         }
     }
 
