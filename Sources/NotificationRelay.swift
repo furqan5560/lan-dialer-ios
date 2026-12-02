@@ -64,10 +64,10 @@ final class NotificationRelay: NSObject, ObservableObject {
                 content: content,
                 trigger: nil
             )
-            center.add(request) { error in
-                if let error {
-                    print("Unable to schedule OTP notification: \(error)")
-                }
+            do {
+                try await center.add(request)
+            } catch {
+                print("Unable to schedule OTP notification: \(error)")
             }
         }
     }

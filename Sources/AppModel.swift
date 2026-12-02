@@ -218,12 +218,7 @@ final class AppModel: ObservableObject {
     func requestContactsAccess() {
         contactsError = nil
         contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
-        if hasContactsAccess {
-            loadContacts()
-            return
-        }
-        switch contactsPermission {
-        case .notDetermined:
+        if contactsPermission == .notDetermined {
             guard !contactsRequestInProgress else { return }
             contactsRequestInProgress = true
             contactStore.requestAccess(for: .contacts) { [weak self] granted, error in
@@ -246,14 +241,16 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
-        case .denied, .restricted:
+        } else if contactsPermission == .denied || contactsPermission == .restricted {
             contactsLoadGeneration += 1
             contactsFetchTask?.cancel()
             contactsFetchTask = nil
             contacts = []
             isLoadingContacts = false
             contactsError = nil
-        @unknown default:
+        } else if hasContactsAccess {
+            loadContacts()
+        } else {
             contactsError = "Contacts permission status is unavailable."
         }
     }
@@ -345,7 +342,7 @@ final class AppModel: ObservableObject {
 
         var valid: [(code: String, hasVerificationContext: Bool)] = []
         for match in candidates {
-            guard !dateRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+            guard !dateRanges.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }),
                   !isAdjacentToDateSeparator(match.range, in: text) else {
                 continue
             }
