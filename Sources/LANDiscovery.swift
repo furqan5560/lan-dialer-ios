@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Combine
+import Darwin
 
 @MainActor
 final class LANDiscovery: NSObject, ObservableObject {
@@ -63,7 +64,9 @@ final class LANDiscovery: NSObject, ObservableObject {
 extension LANDiscovery: NetServiceDelegate {
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         let name = sender.name
-        let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let host = sender.addresses?.compactMap(numericIPv4Address).first
+            ?? sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            ?? ""
         let port = sender.port
         let domain = sender.domain
         Task { @MainActor in
@@ -85,5 +88,26 @@ extension LANDiscovery: NetServiceDelegate {
             self.resolvingServices.remove(key)
             self.services.removeValue(forKey: key)
         }
+    }
+}
+
+private func numericIPv4Address(_ data: Data) -> String? {
+    data.withUnsafeBytes { bytes in
+        guard let address = bytes.baseAddress?.assumingMemoryBound(to: sockaddr.self),
+              address.pointee.sa_family == sa_family_t(AF_INET) else {
+            return nil
+        }
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let result = getnameinfo(
+            address,
+            socklen_t(data.count),
+            &host,
+            socklen_t(host.count),
+            nil,
+            0,
+            NI_NUMERICHOST
+        )
+        guard result == 0 else { return nil }
+        return String(cString: host)
     }
 }

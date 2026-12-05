@@ -15,17 +15,26 @@ struct DialpadView: View {
             let veryCompact = geometry.size.height < 400
             let spacing: CGFloat = veryCompact ? 3 : compact ? 6 : 10
             let rowSpacing: CGFloat = veryCompact ? 2 : compact ? 5 : 8
-            let reservedHeight: CGFloat = veryCompact ? 164 : compact ? 233 : 258
-            let keyHeight = max(20, min(55, (geometry.size.height - reservedHeight) / 4))
+            let verticalPadding: CGFloat = veryCompact ? 4 : 16
+            let fixedContentHeight: CGFloat = (veryCompact ? 40 : 42)
+                + 38
+                + (veryCompact ? 34 : 48)
+                + (compact ? 40 : 50)
+                + spacing * 4
+                + rowSpacing * 3
+                + verticalPadding
+            let availableKeypadHeight = geometry.size.height - fixedContentHeight
+            let keyHeight = min(64, max(44, availableKeypadHeight / 5.6))
 
             VStack(spacing: spacing) {
                 connectionBar(compact: veryCompact)
-                simSelector(compact: veryCompact)
+                simSelector()
                 numberEntry(compact: veryCompact)
                 keypad(buttonHeight: keyHeight, rowSpacing: rowSpacing, compact: compact)
+                actionRow(compact: compact)
             }
             .padding(.horizontal, 18)
-            .padding(.top, veryCompact ? 3 : 8)
+            .padding(.vertical, veryCompact ? 3 : 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 LinearGradient(
@@ -34,12 +43,6 @@ struct DialpadView: View {
                     endPoint: .bottomTrailing
                 )
                 .ignoresSafeArea(.container, edges: .top)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                actionRow(compact: compact)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 6)
-                    .padding(.bottom, 8)
             }
         }
     }
@@ -101,7 +104,7 @@ struct DialpadView: View {
         }
     }
 
-    private func simSelector(compact: Bool) -> some View {
+    private func simSelector() -> some View {
         let sims = gateway.hostStatus?.sims ?? []
         return HStack(spacing: 8) {
             ForEach(1...2, id: \.self) { slot in
@@ -110,21 +113,13 @@ struct DialpadView: View {
                     model.selectSimSlot(slot)
                     UISelectionFeedbackGenerator().selectionChanged()
                 } label: {
-                    VStack(spacing: 1) {
-                        Text(sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                        if let carrierName = sim?.carrierName, !carrierName.isEmpty {
-                            Text(carrierName)
-                                .font(.caption2)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: compact ? 32 : 40)
-                    .foregroundStyle(.primary)
+                    Text(simLabel(slot: slot, sim: sim))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .foregroundStyle(.primary)
                 }
                 .buttonStyle(GlassButtonStyle(
                     tint: model.selectedSimSlot == slot ? .blue : .primary,
@@ -132,6 +127,18 @@ struct DialpadView: View {
                 ))
             }
         }
+    }
+
+    private func simLabel(slot: Int, sim: SimInfo?) -> String {
+        let carrier = sim?.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let carrier, !carrier.isEmpty {
+            return "SIM \(slot) · \(carrier)"
+        }
+        let displayName = sim?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let displayName, !displayName.isEmpty {
+            return displayName
+        }
+        return "SIM \(slot)"
     }
 
     private func numberEntry(compact: Bool) -> some View {

@@ -164,6 +164,10 @@ final class AppModel: ObservableObject {
     }
 
     func connect(to host: DiscoveredHost) {
+        if gateway.endpoint == host.endpoint,
+           gateway.phase == .connecting || gateway.phase == .connected || gateway.phase == .reconnecting {
+            return
+        }
         manualHost = host.host
         manualPort = String(host.port)
         UserDefaults.standard.set(manualHost, forKey: hostKey)

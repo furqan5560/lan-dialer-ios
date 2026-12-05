@@ -40,6 +40,8 @@ struct OtpListView: View {
                 .padding(.bottom, 16)
             }
             .navigationTitle("OTPs")
+            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 if !model.smsItems.isEmpty {
                     ToolbarItem(placement: .navigationBarTrailing) {

@@ -41,14 +41,13 @@ struct MainTabView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea(.container, edges: .top)
+            Color(.systemBackground).ignoresSafeArea()
 
             tabContent
+                .id(selectedTab)
+                .background(Color(.systemBackground).ignoresSafeArea())
+                .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             tabBar
@@ -97,9 +96,7 @@ struct MainTabView: View {
         HStack(spacing: 0) {
             ForEach(MainTab.allCases) { tab in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        selectedTab = tab
-                    }
+                    selectedTab = tab
                     model.setOtpTabSelected(tab == .otps)
                 } label: {
                     VStack(spacing: 4) {

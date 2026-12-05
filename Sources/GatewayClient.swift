@@ -43,10 +43,12 @@ final class GatewayClient: ObservableObject {
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var phaseTransitionTask: Task<Void, Never>?
+    private var connectedTransitionTask: Task<Void, Never>?
     private var connectionTimeoutTask: Task<Void, Never>?
     private var stableConnectionTask: Task<Void, Never>?
     private var generation = 0
     private var reconnectAttempt = 0
+    private var hasReceivedSocketMessage = false
     private var targetHost: String?
     private var targetPort = 8765
     private var selectedSimSlot = 1
@@ -138,6 +140,8 @@ final class GatewayClient: ObservableObject {
         reconnectTask = nil
         phaseTransitionTask?.cancel()
         phaseTransitionTask = nil
+        connectedTransitionTask?.cancel()
+        connectedTransitionTask = nil
         connectionTimeoutTask?.cancel()
         stableConnectionTask?.cancel()
         targetHost = cleanedHost
@@ -262,6 +266,7 @@ final class GatewayClient: ObservableObject {
 
         generation += 1
         let currentGeneration = generation
+        hasReceivedSocketMessage = false
         receiveTask?.cancel()
         pingTask?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
@@ -335,21 +340,35 @@ final class GatewayClient: ObservableObject {
                 @unknown default:
                     continue
                 }
-                if phase != .connected {
+                if !hasReceivedSocketMessage {
+                    hasReceivedSocketMessage = true
                     connectionTimeoutTask?.cancel()
                     connectionTimeoutTask = nil
                     phaseTransitionTask?.cancel()
                     phaseTransitionTask = nil
-                    setPhase(.connected)
-                    send(EmptyPayload(), type: "get_recent_sms")
-                    stableConnectionTask?.cancel()
-                    stableConnectionTask = Task { [weak self] in
+                    connectedTransitionTask?.cancel()
+                    connectedTransitionTask = Task { [weak self] in
                         do {
-                            try await Task.sleep(for: .seconds(15))
+                            try await Task.sleep(for: .seconds(1))
                             guard !Task.isCancelled, let self,
                                   self.generation == generation,
-                                  self.phase == .connected else { return }
-                            self.reconnectAttempt = 0
+                                  self.hasReceivedSocketMessage,
+                                  self.socket != nil else { return }
+                            self.connectedTransitionTask = nil
+                            self.setPhase(.connected)
+                            self.send(EmptyPayload(), type: "get_recent_sms")
+                            self.stableConnectionTask?.cancel()
+                            self.stableConnectionTask = Task { [weak self] in
+                                do {
+                                    try await Task.sleep(for: .seconds(15))
+                                    guard !Task.isCancelled, let self,
+                                          self.generation == generation,
+                                          self.phase == .connected else { return }
+                                    self.reconnectAttempt = 0
+                                } catch {
+                                    return
+                                }
+                            }
                         } catch {
                             return
                         }
@@ -474,7 +493,7 @@ final class GatewayClient: ObservableObject {
     }
 
     private func reportIncomingCallIfNeeded(_ call: IncomingCall) {
-        guard phase == .connected,
+        guard phase == .connected || hasReceivedSocketMessage,
               callKitUUIDByCallId[call.callId] == nil else { return }
         let uuid = UUID()
         callKitUUIDByCallId[call.callId] = uuid
@@ -543,6 +562,9 @@ final class GatewayClient: ObservableObject {
         pingTask?.cancel()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
+        connectedTransitionTask?.cancel()
+        connectedTransitionTask = nil
+        hasReceivedSocketMessage = false
         stableConnectionTask?.cancel()
         stableConnectionTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
@@ -561,7 +583,7 @@ final class GatewayClient: ObservableObject {
             }
         }
 
-        let delay = min(10, 1 << min(reconnectAttempt, 4))
+        let delay = min(15, 2 << min(reconnectAttempt, 3))
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
             do {
@@ -662,6 +684,9 @@ final class GatewayClient: ObservableObject {
         phaseTransitionTask?.cancel()
         phaseTransitionTask = nil
         connectionTimeoutTask?.cancel()
+        connectedTransitionTask?.cancel()
+        connectedTransitionTask = nil
+        hasReceivedSocketMessage = false
         setPhase(.reconnecting)
         openSocket()
     }
