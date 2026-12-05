@@ -709,13 +709,10 @@ private func enumerateCachedContacts() throws -> [CachedContact] {
         }
         guard !phoneNumbers.isEmpty else { return }
 
-        let formattedName = CNContactFormatter.string(from: contact, style: .fullName)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackName = [contact.givenName, contact.familyName]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        let fullName = [formattedName, fallbackName].compactMap { $0 }.first { !$0.isEmpty }
-            ?? phoneNumbers[0]
+        let fullName = fallbackName.isEmpty ? phoneNumbers[0] : fallbackName
         let normalizedNumbers = phoneNumbers
             .map { number in String(number.filter { $0.isNumber }) }
             .sorted()

@@ -42,6 +42,9 @@ final class GatewayClient: ObservableObject {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var phaseTransitionTask: Task<Void, Never>?
+    private var connectionTimeoutTask: Task<Void, Never>?
+    private var stableConnectionTask: Task<Void, Never>?
     private var generation = 0
     private var reconnectAttempt = 0
     private var targetHost: String?
@@ -117,6 +120,7 @@ final class GatewayClient: ObservableObject {
 
     func connect(host: String, port: Int, reconnecting: Bool = false, force: Bool = false) {
         let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !cleanedHost.isEmpty, (1...65_535).contains(port) else {
             print("Invalid gateway endpoint: \(cleanedHost):\(port)")
             return
@@ -132,19 +136,23 @@ final class GatewayClient: ObservableObject {
         }
         reconnectTask?.cancel()
         reconnectTask = nil
+        phaseTransitionTask?.cancel()
+        phaseTransitionTask = nil
+        connectionTimeoutTask?.cancel()
+        stableConnectionTask?.cancel()
         targetHost = cleanedHost
         targetPort = port
         refreshHotspotConnection()
         audioBridge.resolveRemoteHost(cleanedHost)
         endpoint = "\(cleanedHost):\(port)"
-        phase = reconnecting ? .reconnecting : .connecting
+        setPhase(reconnecting ? .reconnecting : .connecting)
         reconnectAttempt = 0
         openSocket()
     }
 
     func reconnect() {
         guard let targetHost else {
-            phase = .searching
+            setPhase(.searching)
             return
         }
         connect(host: targetHost, port: targetPort, force: true)
@@ -262,6 +270,18 @@ final class GatewayClient: ObservableObject {
         socket = newSocket
         newSocket.resume()
         reconnectTask = nil
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, let self,
+                      self.generation == currentGeneration,
+                      self.phase != .connected else { return }
+                self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+            } catch {
+                return
+            }
+        }
         sendHello()
         send(SelectSim(simSlot: selectedSimSlot), type: "select_sim")
 
@@ -316,10 +336,25 @@ final class GatewayClient: ObservableObject {
                     continue
                 }
                 if phase != .connected {
-                    phase = .connected
+                    connectionTimeoutTask?.cancel()
+                    connectionTimeoutTask = nil
+                    phaseTransitionTask?.cancel()
+                    phaseTransitionTask = nil
+                    setPhase(.connected)
                     send(EmptyPayload(), type: "get_recent_sms")
+                    stableConnectionTask?.cancel()
+                    stableConnectionTask = Task { [weak self] in
+                        do {
+                            try await Task.sleep(for: .seconds(15))
+                            guard !Task.isCancelled, let self,
+                                  self.generation == generation,
+                                  self.phase == .connected else { return }
+                            self.reconnectAttempt = 0
+                        } catch {
+                            return
+                        }
+                    }
                 }
-                reconnectAttempt = 0
                 handle(data)
             }
         } catch {
@@ -358,8 +393,8 @@ final class GatewayClient: ObservableObject {
             case "missed_calls_sync":
                 missedCalls = try decoder.decode(MissedCallsSync.self, from: data).calls
                 onMissedCallsReceived?(missedCalls)
-            case "sms_received", "otp_received", "sms", "message_received":
-                let item = try decoder.decode(SyncedSmsItem.self, from: data)
+            case "sms_received", "otp_received", "sms", "otp", "message_received":
+                let item = try decodeSmsItem(from: object)
                 setOtpHotspotRestricted(false)
                 onSmsReceived?(item)
             case "sms_list", "otp_list":
@@ -379,11 +414,17 @@ final class GatewayClient: ObservableObject {
     }
 
     private func decodeSmsList(from object: [String: Any]) throws -> [SyncedSmsItem] {
+        let payload = object["payload"] as? [String: Any]
         let rawEntries = object["messages"]
             ?? object["sms"]
             ?? object["items"]
             ?? object["otps"]
             ?? object["entries"]
+            ?? payload?["messages"]
+            ?? payload?["sms"]
+            ?? payload?["items"]
+            ?? payload?["otps"]
+            ?? payload?["entries"]
         guard let entries = rawEntries as? [[String: Any]] else {
             throw GatewayDecodingError.invalidSmsList
         }
@@ -391,6 +432,16 @@ final class GatewayClient: ObservableObject {
             let entryData = try JSONSerialization.data(withJSONObject: entry)
             return try JSONDecoder().decode(SyncedSmsItem.self, from: entryData)
         }
+    }
+
+    private func decodeSmsItem(from object: [String: Any]) throws -> SyncedSmsItem {
+        let nested = (object["payload"] as? [String: Any])
+            ?? (object["sms"] as? [String: Any])
+            ?? (object["otp"] as? [String: Any])
+            ?? (object["message"] as? [String: Any])
+        let item = nested ?? object
+        let itemData = try JSONSerialization.data(withJSONObject: item)
+        return try JSONDecoder().decode(SyncedSmsItem.self, from: itemData)
     }
 
     private func sendHello() {
@@ -490,11 +541,27 @@ final class GatewayClient: ObservableObject {
         generation += 1
         receiveTask?.cancel()
         pingTask?.cancel()
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        stableConnectionTask?.cancel()
+        stableConnectionTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
-        phase = .reconnecting
+        phaseTransitionTask?.cancel()
+        let retryGeneration = generation
+        phaseTransitionTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self,
+                      self.generation == retryGeneration,
+                      self.reconnectTask != nil else { return }
+                self.setPhase(.reconnecting)
+            } catch {
+                return
+            }
+        }
 
-        let delay = min(30, 1 << min(reconnectAttempt, 5))
+        let delay = min(10, 1 << min(reconnectAttempt, 4))
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
             do {
@@ -588,10 +655,20 @@ final class GatewayClient: ObservableObject {
 
     private func reconnectImmediately() {
         guard targetHost != nil else { return }
+        guard socket == nil else { return }
+        guard reconnectTask != nil || phase != .connecting else { return }
         reconnectTask?.cancel()
         reconnectTask = nil
-        phase = .reconnecting
+        phaseTransitionTask?.cancel()
+        phaseTransitionTask = nil
+        connectionTimeoutTask?.cancel()
+        setPhase(.reconnecting)
         openSocket()
+    }
+
+    private func setPhase(_ newPhase: ConnectionPhase) {
+        guard phase != newPhase else { return }
+        phase = newPhase
     }
 
     private func beginBackgroundTask() {

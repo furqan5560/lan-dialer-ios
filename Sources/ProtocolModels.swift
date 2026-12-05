@@ -153,7 +153,9 @@ struct SyncedSmsItem: Codable, Identifiable, Equatable {
     var simSlot: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case id, sender, body, timestamp, timestampMs, extractedCode, code, isOtp, isRead, simSlot
+        case id, sender, from, address, body, message, text
+        case timestamp, timestampMs, receivedAt, createdAt, date
+        case extractedCode, code, isOtp, isRead, simSlot
     }
 
     init(
@@ -176,29 +178,41 @@ struct SyncedSmsItem: Codable, Identifiable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        sender = try container.decodeIfPresent(String.self, forKey: .sender) ?? "Unknown sender"
-        body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
-        if let extractedCode = try container.decodeIfPresent(String.self, forKey: .extractedCode) {
+        sender = (try? container.decode(String.self, forKey: .sender))
+            ?? (try? container.decode(String.self, forKey: .from))
+            ?? (try? container.decode(String.self, forKey: .address))
+            ?? "Unknown sender"
+        body = (try? container.decode(String.self, forKey: .body))
+            ?? (try? container.decode(String.self, forKey: .message))
+            ?? (try? container.decode(String.self, forKey: .text))
+            ?? ""
+        if let extractedCode = try? container.decode(String.self, forKey: .extractedCode) {
             self.extractedCode = extractedCode
         } else {
-            extractedCode = try container.decodeIfPresent(String.self, forKey: .code)
+            extractedCode = try? container.decode(String.self, forKey: .code)
         }
-        isRead = try container.decodeIfPresent(Bool.self, forKey: .isRead) ?? false
-        simSlot = try container.decodeIfPresent(Int.self, forKey: .simSlot)
+        isRead = (try? container.decode(Bool.self, forKey: .isRead)) ?? false
+        simSlot = try? container.decode(Int.self, forKey: .simSlot)
 
-        if let timestampMs = try container.decodeIfPresent(Int64.self, forKey: .timestampMs) {
+        if let timestampMs = try? container.decode(Int64.self, forKey: .timestampMs) {
             timestamp = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1_000)
-        } else if let rawTimestamp = try? container.decode(Double.self, forKey: .timestamp) {
+        } else if let rawTimestamp = (try? container.decode(Double.self, forKey: .timestamp))
+                    ?? (try? container.decode(Double.self, forKey: .receivedAt))
+                    ?? (try? container.decode(Double.self, forKey: .createdAt))
+                    ?? (try? container.decode(Double.self, forKey: .date)) {
             let seconds = rawTimestamp > 10_000_000_000 ? rawTimestamp / 1_000 : rawTimestamp
             timestamp = Date(timeIntervalSince1970: seconds)
-        } else if let timestampString = try? container.decode(String.self, forKey: .timestamp),
+        } else if let timestampString = (try? container.decode(String.self, forKey: .timestamp))
+                    ?? (try? container.decode(String.self, forKey: .receivedAt))
+                    ?? (try? container.decode(String.self, forKey: .createdAt))
+                    ?? (try? container.decode(String.self, forKey: .date)),
                   let parsedDate = ISO8601DateFormatter().date(from: timestampString) {
             timestamp = parsedDate
         } else {
             timestamp = Date()
         }
 
-        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
     }
 
     func encode(to encoder: Encoder) throws {

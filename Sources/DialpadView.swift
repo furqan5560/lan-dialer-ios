@@ -23,10 +23,9 @@ struct DialpadView: View {
                 simSelector(compact: veryCompact)
                 numberEntry(compact: veryCompact)
                 keypad(buttonHeight: keyHeight, rowSpacing: rowSpacing, compact: compact)
-                actionRow(compact: veryCompact)
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, veryCompact ? 3 : 8)
+            .padding(.top, veryCompact ? 3 : 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 LinearGradient(
@@ -35,6 +34,12 @@ struct DialpadView: View {
                     endPoint: .bottomTrailing
                 )
                 .ignoresSafeArea(.container, edges: .top)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                actionRow(compact: compact)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
             }
         }
     }
@@ -109,14 +114,16 @@ struct DialpadView: View {
                         Text(sim.flatMap { $0.displayName.isEmpty ? nil : $0.displayName } ?? "SIM \(slot)")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         if let carrierName = sim?.carrierName, !carrierName.isEmpty {
                             Text(carrierName)
                                 .font(.caption2)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: compact ? 26 : 38)
+                    .frame(height: compact ? 32 : 40)
                     .foregroundStyle(.primary)
                 }
                 .buttonStyle(GlassButtonStyle(
