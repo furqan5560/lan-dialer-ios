@@ -4,6 +4,7 @@ import Foundation
 
 private struct DecodedAudioPacket {
     let direction: UInt8
+    let sequence: UInt32
     let payload: Data
 }
 
@@ -23,7 +24,11 @@ private enum AudioPacketCodec {
               data[2] == 1 || data[2] == 2 else {
             return nil
         }
-        return DecodedAudioPacket(direction: data[2], payload: data.subdata(in: 12..<packetSize))
+        return DecodedAudioPacket(
+            direction: data[2],
+            sequence: readUInt32(data, at: 4),
+            payload: data.subdata(in: 12..<packetSize)
+        )
     }
 
     static func encode(direction: UInt8, sequence: UInt32, timestampMs: UInt32, payload: Data) -> Data? {
@@ -40,6 +45,13 @@ private enum AudioPacketCodec {
 
     private static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
         (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
     }
 
     private static func append(_ value: UInt16, to data: inout Data) {
@@ -113,13 +125,22 @@ private final class PCM16FrameConverter {
 }
 
 final class UDPCallAudioBridge {
+    private static let maxBufferedDownlinkFrames = 10
+
     private let queue = DispatchQueue(label: "com.landialer.audio-bridge")
+    private let playbackFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000,
+        channels: 1,
+        interleaved: false
+    )
     private var socketFD: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var resolvedHostAddress: UDPPeerAddress?
     private var downlinkPeerAddress: UDPPeerAddress?
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
+    private var audioGeneration = 0
     private var callAudioRequested = false
     private var callKitAudioSessionManaged = false
     private var callKitAudioSessionActive = false
@@ -127,8 +148,12 @@ final class UDPCallAudioBridge {
     private var muted = false
     private var speakerEnabled = true
     private var sequence: UInt32 = 0
+    private var lastDownlinkSequence: UInt32?
+    private var scheduledDownlinkBuffers = 0
     private var rxPackets = 0
     private var txPackets = 0
+    private var lastDiagnosticsPublishedAt: TimeInterval = -1
+    private var lastPublishedStatus = ""
     private var audioStatus = "Audio idle"
 
     var onDiagnostics: ((Int, Int, String) -> Void)?
@@ -196,6 +221,10 @@ final class UDPCallAudioBridge {
     }
 
     func resolveRemoteHost(_ host: String) {
+        configurePeer(host: host, port: nil)
+    }
+
+    func configurePeer(host: String, port: Int?) {
         queue.async {
             let hostname = host.hasPrefix("[") && host.hasSuffix("]")
                 ? String(host.dropFirst().dropLast())
@@ -212,18 +241,33 @@ final class UDPCallAudioBridge {
             }
             defer { freeaddrinfo(results) }
 
+            var chosenStorage: sockaddr_storage?
+            var chosenLength: socklen_t = 0
             var current: UnsafeMutablePointer<addrinfo>? = firstResult
             while let addressInfo = current?.pointee {
-                if addressInfo.ai_family == AF_INET || addressInfo.ai_family == AF_INET6,
+                if (addressInfo.ai_family == AF_INET || addressInfo.ai_family == AF_INET6),
                    addressInfo.ai_addrlen <= socklen_t(MemoryLayout<sockaddr_storage>.size) {
                     var storage = sockaddr_storage()
                     memcpy(&storage, addressInfo.ai_addr, Int(addressInfo.ai_addrlen))
-                    self.resolvedHostAddress = UDPPeerAddress(storage: storage, length: socklen_t(addressInfo.ai_addrlen))
-                    return
+                    chosenStorage = storage
+                    chosenLength = socklen_t(addressInfo.ai_addrlen)
+                    if addressInfo.ai_family == AF_INET {
+                        break
+                    }
                 }
                 current = addressInfo.ai_next
             }
-            print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
+
+            guard var storage = chosenStorage, chosenLength > 0 else {
+                print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
+                return
+            }
+            let peerAddress = UDPPeerAddress(storage: storage, length: chosenLength)
+            self.resolvedHostAddress = peerAddress
+            if let port, (1...65_535).contains(port) {
+                Self.assignPort(UInt16(port), to: &storage)
+                self.downlinkPeerAddress = UDPPeerAddress(storage: storage, length: chosenLength)
+            }
         }
     }
 
@@ -278,7 +322,7 @@ final class UDPCallAudioBridge {
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
             } catch {
                 self.audioStatus = error.localizedDescription
-                self.publishDiagnostics()
+                self.publishDiagnostics(force: true)
             }
         }
     }
@@ -303,10 +347,20 @@ final class UDPCallAudioBridge {
         }
         let data = Data(buffer.prefix(receivedCount))
         guard let packet = AudioPacketCodec.decode(data), packet.direction == 1 else { return }
+        applyResolvedIPv6Scope(to: &sender)
+        if let resolvedHostAddress, !Self.sameHostAddress(sender, resolvedHostAddress.storage) {
+            return
+        }
         rxPackets += 1
         publishDiagnostics()
-        applyResolvedIPv6Scope(to: &sender)
         downlinkPeerAddress = UDPPeerAddress(storage: sender, length: senderLength)
+        if let previous = lastDownlinkSequence {
+            let delta = Int32(bitPattern: packet.sequence &- previous)
+            if delta <= 0 && delta > -500 {
+                return
+            }
+        }
+        lastDownlinkSequence = packet.sequence
         playDownlink(packet.payload)
     }
 
@@ -328,13 +382,13 @@ final class UDPCallAudioBridge {
     }
 
     private func playDownlink(_ payload: Data) {
-        guard callAudioRequested, let player,
-              let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: 16_000,
-                channels: 1,
-                interleaved: false
-              ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
+        guard callAudioRequested,
+              let engine,
+              engine.isRunning,
+              let player,
+              let format = playbackFormat,
+              scheduledDownlinkBuffers < Self.maxBufferedDownlinkFrames,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
               let samples = buffer.floatChannelData?.pointee else {
             return
         }
@@ -345,7 +399,14 @@ final class UDPCallAudioBridge {
             samples[index] = Float(Int16(bitPattern: raw)) / 32_768.0
         }
         buffer.frameLength = 320
-        player.scheduleBuffer(buffer)
+        scheduledDownlinkBuffers += 1
+        let expectedGeneration = audioGeneration
+        player.scheduleBuffer(buffer) { [weak self] in
+            self?.queue.async {
+                guard let self, self.audioGeneration == expectedGeneration else { return }
+                self.scheduledDownlinkBuffers = max(0, self.scheduledDownlinkBuffers - 1)
+            }
+        }
         if !player.isPlaying {
             player.play()
         }
@@ -375,12 +436,18 @@ final class UDPCallAudioBridge {
                 self.publishDiagnostics()
             } else {
                 self.audioStatus = "UDP audio send failed: \(String(cString: strerror(errno)))"
-                self.publishDiagnostics()
+                self.publishDiagnostics(force: true)
             }
         }
     }
 
-    private func publishDiagnostics() {
+    private func publishDiagnostics(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && audioStatus == lastPublishedStatus && lastDiagnosticsPublishedAt >= 0 && now - lastDiagnosticsPublishedAt < 0.2 {
+            return
+        }
+        lastDiagnosticsPublishedAt = now
+        lastPublishedStatus = audioStatus
         let rxPackets = self.rxPackets
         let txPackets = self.txPackets
         let audioStatus = self.audioStatus
@@ -394,7 +461,7 @@ final class UDPCallAudioBridge {
               !callKitAudioSessionManaged || callKitAudioSessionActive else { return }
         permissionRequestPending = true
         audioStatus = "Requesting microphone"
-        publishDiagnostics()
+        publishDiagnostics(force: true)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard let self else { return }
             self.queue.async {
@@ -403,7 +470,7 @@ final class UDPCallAudioBridge {
                       !self.callKitAudioSessionManaged || self.callKitAudioSessionActive else { return }
                 guard granted else {
                     self.audioStatus = "Mic denied"
-                    self.publishDiagnostics()
+                    self.publishDiagnostics(force: true)
                     return
                 }
                 self.configureAndStartAudio()
@@ -437,12 +504,7 @@ final class UDPCallAudioBridge {
             }
             guard let frameConverter = PCM16FrameConverter(inputFormat: inputFormat, onFrame: { [weak self] frame in
                 self?.enqueueUplink(frame)
-            }), let playbackFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: 16_000,
-                channels: 1,
-                interleaved: false
-            ) else {
+            }), let playbackFormat else {
                 throw AudioBridgeError.converterUnavailable
             }
 
@@ -456,10 +518,13 @@ final class UDPCallAudioBridge {
                 frameConverter.consume(buffer)
             }
             try engine.start()
+            self.audioGeneration &+= 1
+            self.lastDownlinkSequence = nil
+            self.scheduledDownlinkBuffers = 0
             self.engine = engine
             self.player = player
             audioStatus = "Audio active"
-            publishDiagnostics()
+            publishDiagnostics(force: true)
         } catch {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -471,13 +536,16 @@ final class UDPCallAudioBridge {
                 }
             }
             audioStatus = error.localizedDescription
-            publishDiagnostics()
+            publishDiagnostics(force: true)
             print("Unable to start call audio: \(error)")
         }
     }
 
     private func stopAudioOnQueue(deactivateSession: Bool) {
         var teardownError: String?
+        audioGeneration &+= 1
+        scheduledDownlinkBuffers = 0
+        lastDownlinkSequence = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             player?.stop()
@@ -494,7 +562,72 @@ final class UDPCallAudioBridge {
             }
         }
         audioStatus = teardownError ?? "Audio inactive"
-        publishDiagnostics()
+        publishDiagnostics(force: true)
+    }
+
+    private static func assignPort(_ port: UInt16, to storage: inout sockaddr_storage) {
+        if storage.ss_family == sa_family_t(AF_INET) {
+            withUnsafeMutablePointer(to: &storage) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { addr in
+                    addr.pointee.sin_port = port.bigEndian
+                }
+            }
+        } else if storage.ss_family == sa_family_t(AF_INET6) {
+            withUnsafeMutablePointer(to: &storage) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { addr in
+                    addr.pointee.sin6_port = port.bigEndian
+                }
+            }
+        }
+    }
+
+    private static func sameHostAddress(_ lhs: sockaddr_storage, _ rhs: sockaddr_storage) -> Bool {
+        if lhs.ss_family == sa_family_t(AF_INET) && rhs.ss_family == sa_family_t(AF_INET) {
+            return withUnsafePointer(to: lhs) { lp in
+                withUnsafePointer(to: rhs) { rp in
+                    let l = lp.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                    let r = rp.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                    return l == r
+                }
+            }
+        }
+        if lhs.ss_family == sa_family_t(AF_INET6) && rhs.ss_family == sa_family_t(AF_INET6) {
+            return withUnsafePointer(to: lhs) { lp in
+                withUnsafePointer(to: rhs) { rp in
+                    var l = lp.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    var r = rp.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    return memcmp(&l, &r, MemoryLayout<in6_addr>.size) == 0
+                }
+            }
+        }
+        if let mappedV4 = extractIPv4FromMappedV6(lhs), rhs.ss_family == sa_family_t(AF_INET) {
+            return withUnsafePointer(to: rhs) { rp in
+                mappedV4 == rp.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            }
+        }
+        if let mappedV4 = extractIPv4FromMappedV6(rhs), lhs.ss_family == sa_family_t(AF_INET) {
+            return withUnsafePointer(to: lhs) { lp in
+                mappedV4 == lp.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            }
+        }
+        return false
+    }
+
+    private static func extractIPv4FromMappedV6(_ storage: sockaddr_storage) -> in_addr_t? {
+        guard storage.ss_family == sa_family_t(AF_INET6) else { return nil }
+        return withUnsafePointer(to: storage) { pointer in
+            let addr6 = pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+            return withUnsafeBytes(of: addr6) { bytes in
+                guard bytes.count == 16 else { return nil }
+                for idx in 0..<10 where bytes[idx] != 0 { return nil }
+                guard bytes[10] == 0xFF && bytes[11] == 0xFF else { return nil }
+                var v4: in_addr_t = 0
+                withUnsafeMutableBytes(of: &v4) { destination in
+                    destination.copyBytes(from: bytes[12..<16])
+                }
+                return v4
+            }
+        }
     }
 }
 

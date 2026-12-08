@@ -1,132 +1,201 @@
 import SwiftUI
 import UIKit
 
+private struct DialpadKey: Identifiable {
+    let digit: String
+    let letters: String
+
+    var id: String { digit }
+}
+
 struct DialpadView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var gateway: GatewayClient
     @ObservedObject var discovery: LANDiscovery
     let onOpenSettings: () -> Void
 
-    private let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]]
+    @State private var suppressNextZeroTap = false
+    @State private var suppressNextDeleteTap = false
+
+    private let rows: [[DialpadKey]] = [
+        [
+            DialpadKey(digit: "1", letters: ""),
+            DialpadKey(digit: "2", letters: "ABC"),
+            DialpadKey(digit: "3", letters: "DEF")
+        ],
+        [
+            DialpadKey(digit: "4", letters: "GHI"),
+            DialpadKey(digit: "5", letters: "JKL"),
+            DialpadKey(digit: "6", letters: "MNO")
+        ],
+        [
+            DialpadKey(digit: "7", letters: "PQRS"),
+            DialpadKey(digit: "8", letters: "TUV"),
+            DialpadKey(digit: "9", letters: "WXYZ")
+        ],
+        [
+            DialpadKey(digit: "*", letters: ""),
+            DialpadKey(digit: "0", letters: "+"),
+            DialpadKey(digit: "#", letters: "")
+        ]
+    ]
 
     var body: some View {
         GeometryReader { geometry in
-            let compact = geometry.size.height < 620
-            let veryCompact = geometry.size.height < 400
-            let spacing: CGFloat = veryCompact ? 3 : compact ? 6 : 10
-            let rowSpacing: CGFloat = veryCompact ? 2 : compact ? 5 : 8
-            let verticalPadding: CGFloat = veryCompact ? 4 : 16
-            let fixedContentHeight: CGFloat = (veryCompact ? 40 : 42)
-                + 38
-                + (veryCompact ? 34 : 48)
-                + (compact ? 40 : 50)
-                + spacing * 4
-                + rowSpacing * 3
-                + verticalPadding
-            let availableKeypadHeight = geometry.size.height - fixedContentHeight
-            let keyHeight = min(64, max(44, availableKeypadHeight / 5.6))
+            let height = geometry.size.height
+            let width = geometry.size.width
+            let compact = height < 660
+            let headerHeight: CGFloat = compact ? 58 : 70
+            let displayHeight: CGFloat = compact ? 54 : 76
+            let verticalChrome: CGFloat = headerHeight + displayHeight + (compact ? 28 : 44)
+            let maxKeyByHeight = (height - verticalChrome - 68) / 5.0
+            let maxKeyByWidth = (width - 56 - 2 * 20) / 3.0
+            let keySize = max(52, min(82, min(maxKeyByHeight, maxKeyByWidth)))
+            let columnSpacing = max(14, min(28, keySize * 0.28))
+            let rowSpacing = max(10, min(18, keySize * 0.20))
 
-            VStack(spacing: spacing) {
-                connectionBar(compact: veryCompact)
-                simSelector()
-                numberEntry(compact: veryCompact)
-                keypad(buttonHeight: keyHeight, rowSpacing: rowSpacing, compact: compact)
-                actionRow(compact: compact)
+            VStack(spacing: 0) {
+                topStatusStrip(compact: compact)
+                    .padding(.top, compact ? 4 : 8)
+
+                Spacer(minLength: compact ? 4 : 12)
+
+                numberDisplay(compact: compact)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, compact ? 10 : 18)
+
+                VStack(spacing: rowSpacing) {
+                    ForEach(rows.indices, id: \.self) { rowIndex in
+                        HStack(spacing: columnSpacing) {
+                            ForEach(rows[rowIndex]) { key in
+                                keypadButton(key, keySize: keySize)
+                            }
+                        }
+                    }
+
+                    callActionRow(keySize: keySize, columnSpacing: columnSpacing)
+                        .padding(.top, compact ? 2 : 6)
+                }
+
+                Spacer(minLength: compact ? 8 : 18)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, veryCompact ? 3 : 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                LinearGradient(
-                    colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea(.container, edges: .top)
-            }
+            .background(Color(.systemBackground).ignoresSafeArea())
         }
     }
 
-    private func connectionBar(compact: Bool) -> some View {
-        HStack(spacing: 10) {
-            Text("LANDialer")
-                .font(compact ? .headline.weight(.bold) : .title3.weight(.bold))
-            Spacer(minLength: 4)
-            Menu {
-                if discovery.hosts.isEmpty {
-                    Text("No gateways found")
-                } else {
-                    ForEach(discovery.hosts) { host in
-                        Button {
-                            model.connect(to: host)
-                        } label: {
-                            Label("\(host.name) · \(host.endpoint)", systemImage: "wifi")
+    private func topStatusStrip(compact: Bool) -> some View {
+        VStack(spacing: compact ? 6 : 8) {
+            HStack(spacing: 8) {
+                Menu {
+                    if discovery.hosts.isEmpty {
+                        Text("No gateways found")
+                    } else {
+                        ForEach(discovery.hosts) { host in
+                            Button {
+                                model.connect(to: host)
+                            } label: {
+                                Label("\(host.name) · \(host.endpoint)", systemImage: "wifi")
+                            }
                         }
                     }
-                }
-                Button {
-                    model.connectManually()
+                    Button {
+                        model.connectManually()
+                    } label: {
+                        Label("Reconnect", systemImage: "arrow.clockwise")
+                    }
                 } label: {
-                    Label("Reconnect", systemImage: "arrow.clockwise")
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(gateway.phase == .connected ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(gateway.phase == .connected ? "Connected" : "Offline")
-                            .font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(connectionStatusColor)
+                            .frame(width: 7, height: 7)
+                        Text(connectionStatusLabel)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
                         if let endpoint = gateway.endpoint {
-                            Text(endpoint)
+                            Text("· \(endpoint)")
                                 .font(.caption2)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemFill), in: Capsule())
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(GlassButtonStyle(cornerRadius: 24))
-            .accessibilityLabel("Gateway connection")
+                .accessibilityLabel("Gateway connection")
 
-            Button(action: onOpenSettings) {
-                Image(systemName: "gearshape")
-                    .font(.headline)
-                    .frame(width: compact ? 36 : 42, height: compact ? 36 : 42)
-                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+
+                simMenuPill
             }
-            .buttonStyle(GlassButtonStyle(cornerRadius: 22))
-            .accessibilityLabel("Settings")
+            .padding(.horizontal, 18)
         }
     }
 
-    private func simSelector() -> some View {
+    private var connectionStatusLabel: String {
+        switch gateway.phase {
+        case .connected: return "Connected"
+        case .connecting: return "Connecting…"
+        case .reconnecting: return "Reconnecting…"
+        case .searching: return "Searching"
+        }
+    }
+
+    private var connectionStatusColor: Color {
+        switch gateway.phase {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .searching: return .secondary
+        }
+    }
+
+    private var simMenuPill: some View {
         let sims = gateway.hostStatus?.sims ?? []
-        return HStack(spacing: 8) {
+        let activeSim = sims.first { $0.slotIndex == model.selectedSimSlot }
+        return Menu {
             ForEach(1...2, id: \.self) { slot in
-                let sim = sims.first { $0.slotIndex == slot - 1 }
+                let sim = sims.first { $0.slotIndex == slot }
                 Button {
                     model.selectSimSlot(slot)
                     UISelectionFeedbackGenerator().selectionChanged()
                 } label: {
-                    Text(simLabel(slot: slot, sim: sim))
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .foregroundStyle(.primary)
+                    Label(
+                        simLabel(slot: slot, sim: sim),
+                        systemImage: model.selectedSimSlot == slot ? "checkmark" : "simcard"
+                    )
                 }
-                .buttonStyle(GlassButtonStyle(
-                    tint: model.selectedSimSlot == slot ? .blue : .primary,
-                    cornerRadius: 12
-                ))
             }
+        } label: {
+            HStack(spacing: 5) {
+                Text(shortSimBadge(slot: model.selectedSimSlot, sim: activeSim))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemFill), in: Capsule())
         }
+        .accessibilityLabel("Select SIM slot")
+    }
+
+    private func shortSimBadge(slot: Int, sim: SimInfo?) -> String {
+        let carrier = sim?.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let carrier, !carrier.isEmpty {
+            return "SIM \(slot) · \(carrier)"
+        }
+        let displayName = sim?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let displayName, !displayName.isEmpty, displayName != "SIM \(slot)" {
+            return "SIM \(slot) · \(displayName)"
+        }
+        return "SIM \(slot)"
     }
 
     private func simLabel(slot: Int, sim: SimInfo?) -> String {
@@ -134,99 +203,192 @@ struct DialpadView: View {
         if let carrier, !carrier.isEmpty {
             return "SIM \(slot) · \(carrier)"
         }
-        let displayName = sim?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let displayName, !displayName.isEmpty {
-            return displayName
-        }
         return "SIM \(slot)"
     }
 
-    private func numberEntry(compact: Bool) -> some View {
-        DialedNumberField(text: $model.dialedNumber, selection: $model.dialedSelection)
-            .frame(height: compact ? 34 : 48)
+    private func numberDisplay(compact: Bool) -> some View {
+        VStack(spacing: 4) {
+            DialedNumberField(
+                text: $model.dialedNumber,
+                selection: $model.dialedSelection,
+                fontSize: compact ? 30 : 36
+            )
+            .frame(height: compact ? 38 : 48)
             .accessibilityLabel("Phone number")
+
+            Text(matchedContactName ?? (gateway.phase == .connected ? " " : "Gateway offline · tap status to connect"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 
-    private func keypad(buttonHeight: CGFloat, rowSpacing: CGFloat, compact: Bool) -> some View {
-        VStack(spacing: rowSpacing) {
-            ForEach(rows.indices, id: \.self) { rowIndex in
-                HStack(spacing: compact ? 8 : 12) {
-                    ForEach(rows[rowIndex], id: \.self) { digit in
-                        Button {
-                            model.appendDigit(digit)
-                        } label: {
-                            Text(digit)
-                                .font(.system(
-                                    size: min(compact ? 22 : 26, max(16, buttonHeight * 0.68)),
-                                    weight: .medium,
-                                    design: .rounded
-                                ))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: buttonHeight)
-                        }
-                        .buttonStyle(GlassButtonStyle(cornerRadius: 32))
-                        .accessibilityLabel(digit)
-                    }
+    private var matchedContactName: String? {
+        let digits = String(model.dialedNumber.filter(\.isNumber))
+        guard digits.count >= 3 else { return nil }
+        return model.contacts.first { contact in
+            contact.phoneNumbers.contains { phone in
+                let contactDigits = String(phone.filter(\.isNumber))
+                return contactDigits == digits || (digits.count >= 6 && contactDigits.hasSuffix(digits))
+            }
+        }?.fullName
+    }
+
+    private func keypadButton(_ key: DialpadKey, keySize: CGFloat) -> some View {
+        let button = Button {
+            if key.digit == "0" && suppressNextZeroTap {
+                suppressNextZeroTap = false
+                return
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            model.appendDigit(key.digit)
+        } label: {
+            VStack(spacing: 1) {
+                if key.digit == "*" || key.digit == "#" {
+                    Text(key.digit)
+                        .font(.system(size: keySize * 0.42, weight: .regular))
+                        .foregroundStyle(.primary)
+                        .offset(y: key.digit == "*" ? keySize * 0.04 : 0)
+                } else {
+                    Text(key.digit)
+                        .font(.system(size: keySize * 0.43, weight: .regular))
+                        .foregroundStyle(.primary)
+                    Text(key.letters.isEmpty ? " " : key.letters)
+                        .font(.system(
+                            size: key.digit == "0" ? keySize * 0.19 : keySize * 0.135,
+                            weight: key.digit == "0" ? .medium : .semibold
+                        ))
+                        .tracking(key.digit == "0" ? 0 : 1.5)
+                        .foregroundStyle(.primary)
+                        .opacity(key.letters.isEmpty ? 0 : 1)
                 }
+            }
+            .frame(width: keySize, height: keySize)
+            .contentShape(Circle())
+        }
+        .buttonStyle(NativeDialpadCircleStyle())
+        .accessibilityLabel(key.letters.isEmpty ? key.digit : "\(key.digit), \(key.letters)")
+
+        return Group {
+            if key.digit == "0" {
+                button.simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.45)
+                        .onEnded { _ in
+                            suppressNextZeroTap = true
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            model.appendDigit("+")
+                        }
+                )
+            } else {
+                button
             }
         }
     }
 
-    private func actionRow(compact: Bool) -> some View {
-        HStack(spacing: 10) {
-            Button(action: model.deleteDigit) {
-                Image(systemName: "delete.left")
-                    .font(compact ? .body : .title3)
-                    .frame(width: compact ? 46 : 54, height: compact ? 40 : 50)
-                    .foregroundStyle(.primary)
-            }
-            .buttonStyle(GlassButtonStyle(cornerRadius: 15))
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.6)
-                    .onEnded { _ in
-                        model.clearNumber()
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    }
-            )
-            .accessibilityLabel("Delete last digit; hold to clear number")
+    private func callActionRow(keySize: CGFloat, columnSpacing: CGFloat) -> some View {
+        let isConnected = gateway.phase == .connected
+        let canRecallLast = isConnected && model.dialedNumber.isEmpty && !model.recentCalls.isEmpty
+
+        return HStack(spacing: columnSpacing) {
+            Color.clear
+                .frame(width: keySize, height: keySize)
+                .accessibilityHidden(true)
 
             Button {
-                if gateway.phase == .connected {
-                    model.placeCall()
-                } else {
+                if !isConnected {
                     onOpenSettings()
+                } else if model.dialedNumber.isEmpty {
+                    if let last = model.recentCalls.first?.number, !last.isEmpty {
+                        model.dialedNumber = last
+                        model.dialedSelection = NSRange(location: (last as NSString).length, length: 0)
+                    }
+                } else {
+                    model.placeCall()
                 }
             } label: {
-                Label(
-                    gateway.phase == .connected ? "Call" : "Connect to gateway",
-                    systemImage: gateway.phase == .connected ? "phone.fill" : "wifi"
-                )
-                .font(compact ? .subheadline.weight(.semibold) : .headline)
-                .foregroundStyle(gateway.phase == .connected ? Color.green : Color.blue)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .frame(height: compact ? 40 : 50)
+                Image(systemName: "phone.fill")
+                    .font(.system(size: keySize * 0.37, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: keySize, height: keySize)
+                    .background(
+                        Circle().fill(isConnected ? Color.green : Color.green.opacity(0.45))
+                    )
+                    .contentShape(Circle())
             }
-            .buttonStyle(GlassButtonStyle(
-                tint: gateway.phase == .connected ? .green : .blue,
-                cornerRadius: 25
-            ))
-            .disabled(gateway.phase == .connected && model.dialedNumber.isEmpty)
-            .opacity(gateway.phase == .connected && model.dialedNumber.isEmpty ? 0.48 : 1)
+            .buttonStyle(CallCircleButtonStyle())
+            .disabled(isConnected && model.dialedNumber.isEmpty && !canRecallLast)
+            .opacity(isConnected && model.dialedNumber.isEmpty && !canRecallLast ? 0.55 : 1)
+            .accessibilityLabel(isConnected ? "Call" : "Connect to gateway")
             .accessibilityHint(
-                gateway.phase == .connected
-                    ? "Places a call using the selected SIM"
+                isConnected
+                    ? "Places a call using SIM \(model.selectedSimSlot)"
                     : "Opens Settings to connect to a gateway"
             )
+
+            Group {
+                if model.dialedNumber.isEmpty {
+                    Color.clear
+                        .frame(width: keySize, height: keySize)
+                        .accessibilityHidden(true)
+                } else {
+                    Button {
+                        if suppressNextDeleteTap {
+                            suppressNextDeleteTap = false
+                            return
+                        }
+                        model.deleteDigit()
+                    } label: {
+                        Image(systemName: "delete.left.fill")
+                            .font(.system(size: keySize * 0.30, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .frame(width: keySize, height: keySize)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.55)
+                            .onEnded { _ in
+                                suppressNextDeleteTap = true
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                model.clearNumber()
+                            }
+                    )
+                    .accessibilityLabel("Delete")
+                    .accessibilityHint("Deletes last digit; hold to clear number")
+                }
+            }
         }
+    }
+}
+
+private struct NativeDialpadCircleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Circle().fill(
+                    configuration.isPressed
+                        ? Color(.tertiarySystemFill)
+                        : Color(.secondarySystemFill)
+                )
+            )
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
+private struct CallCircleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .brightness(configuration.isPressed ? -0.08 : 0)
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
     }
 }
 
 private struct DialedNumberField: UIViewRepresentable {
     @Binding var text: String
     @Binding var selection: NSRange?
+    var fontSize: CGFloat
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -239,12 +401,11 @@ private struct DialedNumberField: UIViewRepresentable {
         field.keyboardType = .phonePad
         field.inputView = UIView(frame: .zero)
         field.textContentType = .telephoneNumber
-        field.font = .systemFont(ofSize: 28, weight: .light)
+        field.font = .systemFont(ofSize: fontSize, weight: .regular)
         field.textColor = .label
         field.textAlignment = .center
         field.adjustsFontSizeToFitWidth = true
-        field.minimumFontSize = 17
-        field.placeholder = "Enter number"
+        field.minimumFontSize = 18
         field.autocorrectionType = .no
         field.spellCheckingType = .no
         field.returnKeyType = .done
@@ -253,6 +414,9 @@ private struct DialedNumberField: UIViewRepresentable {
 
     func updateUIView(_ field: UITextField, context: Context) {
         context.coordinator.parent = self
+        if field.font?.pointSize != fontSize {
+            field.font = .systemFont(ofSize: fontSize, weight: .regular)
+        }
         if field.text != text {
             field.text = text
         }

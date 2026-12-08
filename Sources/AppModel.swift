@@ -58,6 +58,8 @@ final class AppModel: ObservableObject {
 
     private let hostKey = "manualHost"
     private let portKey = "manualPort"
+    private let lastHostKey = "lastDiscoveredHost"
+    private let lastPortKey = "lastDiscoveredPort"
     private let simSlotKey = "selectedSimSlot"
     private let callHistoryKey = "recentCallHistory"
     private let smsHistoryKey = "syncedSmsHistory"
@@ -65,6 +67,7 @@ final class AppModel: ObservableObject {
     private let contactStore = CNContactStore()
     private let ringtonePlayer = RingtonePlayer()
     private var ringtoneSuppressedCallId: String?
+    private var locallyAnsweredCallIds: Set<String> = []
     private var lastCallState: CallState?
     private var contactsLoadGeneration = 0
     private var contactsRequestInProgress = false
@@ -118,20 +121,42 @@ final class AppModel: ObservableObject {
         gateway.onCallStateChanged = { [weak self] call in
             guard let self else { return }
             self.recordCallState(call)
+            let ringTarget = self.gateway.ringStatus?.ringTarget ?? self.gateway.incomingCall?.ringTarget
             if let call,
                call.state == .ringing,
+               ringTarget == "client",
                self.gateway.incomingCall?.callId == call.callId {
                 guard self.ringtoneSuppressedCallId != call.callId else { return }
                 self.ringtoneSuppressedCallId = nil
                 self.ringtonePlayer.play(self.selectedRingtone)
                 return
             }
-            if call == nil || call?.state == .ended {
+            if call == nil || call?.state == .ended || call?.state == .idle {
                 self.ringtoneSuppressedCallId = nil
                 self.activeCallNumber = nil
             }
             let callAudioWillRun = call?.state == .dialing || call?.state == .active
             self.ringtonePlayer.stop(deactivateSession: !callAudioWillRun)
+        }
+        gateway.onRingStatusChanged = { [weak self] status in
+            guard let self else { return }
+            if status.ringTarget == "client" && status.state == "ringing"
+                && self.ringtoneSuppressedCallId != status.callId {
+                self.ringtonePlayer.play(self.selectedRingtone)
+            } else {
+                let callAudioWillRun = self.gateway.callState?.state == .dialing
+                    || self.gateway.callState?.state == .active
+                self.ringtonePlayer.stop(deactivateSession: !callAudioWillRun)
+            }
+        }
+        gateway.onRingCancelled = { [weak self] cancelled in
+            guard let self else { return }
+            self.ringtoneSuppressedCallId = cancelled.callId
+            if cancelled.reason == "ANSWERED_LOCALLY" {
+                self.locallyAnsweredCallIds.insert(cancelled.callId)
+            }
+            let managedByCallKit = self.gateway.callKitManager.activeCallUUID != nil
+            self.ringtonePlayer.stop(deactivateSession: !managedByCallKit)
         }
         gateway.onCallActionRequested = { [weak self] callId in
             self?.ringtoneSuppressedCallId = callId
@@ -142,25 +167,49 @@ final class AppModel: ObservableObject {
             self?.mergeMissedCalls(calls)
         }
         discovery.onHostDiscovered = { [weak self] host in
-            guard let self, self.manualHost.isEmpty, self.gateway.endpoint == nil else { return }
-            self.gateway.connect(host: host.host, port: host.port)
+            guard let self else { return }
+            let trimmedManual = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmedManual.isEmpty else { return }
+            if self.gateway.phase != .connected {
+                UserDefaults.standard.set(host.host, forKey: self.lastHostKey)
+                UserDefaults.standard.set(String(host.port), forKey: self.lastPortKey)
+                self.gateway.connect(host: host.host, port: host.port)
+            }
         }
         notifications.configure()
         discovery.start()
 
-        if !manualHost.isEmpty, let port = Int(manualPort) {
-            gateway.connect(host: manualHost, port: port)
+        let trimmedManual = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedManual.isEmpty, let port = Int(manualPort), (1...65_535).contains(port) {
+            gateway.connect(host: trimmedManual, port: port)
+        } else if let savedHost = UserDefaults.standard.string(forKey: lastHostKey),
+                  !savedHost.isEmpty,
+                  let savedPort = Int(UserDefaults.standard.string(forKey: lastPortKey) ?? "8765"),
+                  (1...65_535).contains(savedPort) {
+            gateway.connect(host: savedHost, port: savedPort)
         }
     }
 
     func connectManually() {
+        let trimmedHost = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedHost.isEmpty {
+            UserDefaults.standard.removeObject(forKey: hostKey)
+            if let discovered = discovery.hosts.first {
+                UserDefaults.standard.set(discovered.host, forKey: lastHostKey)
+                UserDefaults.standard.set(String(discovered.port), forKey: lastPortKey)
+                gateway.connect(host: discovered.host, port: discovered.port, force: true)
+            } else {
+                gateway.reconnect()
+            }
+            return
+        }
         guard let port = Int(manualPort), (1...65_535).contains(port) else {
             print("Invalid WebSocket port: \(manualPort)")
             return
         }
-        UserDefaults.standard.set(manualHost, forKey: hostKey)
+        UserDefaults.standard.set(trimmedHost, forKey: hostKey)
         UserDefaults.standard.set(manualPort, forKey: portKey)
-        gateway.connect(host: manualHost, port: port, force: true)
+        gateway.connect(host: trimmedHost, port: port, force: true)
     }
 
     func connect(to host: DiscoveredHost) {
@@ -168,10 +217,11 @@ final class AppModel: ObservableObject {
            gateway.phase == .connecting || gateway.phase == .connected || gateway.phase == .reconnecting {
             return
         }
-        manualHost = host.host
+        manualHost = ""
         manualPort = String(host.port)
-        UserDefaults.standard.set(manualHost, forKey: hostKey)
-        UserDefaults.standard.set(manualPort, forKey: portKey)
+        UserDefaults.standard.removeObject(forKey: hostKey)
+        UserDefaults.standard.set(host.host, forKey: lastHostKey)
+        UserDefaults.standard.set(String(host.port), forKey: lastPortKey)
         gateway.connect(host: host.host, port: host.port, force: true)
     }
 
@@ -214,7 +264,7 @@ final class AppModel: ObservableObject {
         }
         activeCallNumber = number
         let subscriptionId = gateway.hostStatus?.sims.first {
-            $0.slotIndex == selectedSimSlot - 1
+            $0.slotIndex == selectedSimSlot
         }?.subscriptionId
         gateway.dial(number: number, simSlot: selectedSimSlot, subscriptionId: subscriptionId)
     }
@@ -286,6 +336,9 @@ final class AppModel: ObservableObject {
 
     func setOtpTabSelected(_ selected: Bool) {
         isOtpTabSelected = selected
+        if selected && gateway.phase == .connected {
+            gateway.refreshRecentSms()
+        }
     }
 
     func copy(_ item: SyncedSmsItem) {
@@ -331,111 +384,7 @@ final class AppModel: ObservableObject {
     }
 
     private func extractVerificationCode(from body: String) -> String? {
-        let text = body as NSString
-        let candidates = regularExpressionMatches(
-            pattern: #"(?<![0-9])[0-9]{4,8}(?![0-9])"#,
-            in: body
-        )
-        let dateRanges = regularExpressionMatches(
-            pattern: #"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?!\d)"#,
-            in: body
-        )
-        let verificationPattern = #"(?i)\b(?:otp|verification|verify|code|passcode|pin|security|login|authentication|one[- ]time)\b"#
-        let financialPattern = #"(?i)\b(?:amount|price|balance|total|cost|payment|paid|refund|transfer|fee|due|usd|eur|gbp|dollars?|cents?)\b|[$€£¥]"#
-        let dateContextPattern = #"(?i)\b(?:date|dated|year|time|expires?|expiry|valid until|born)\b"#
-
-        var valid: [(code: String, hasVerificationContext: Bool)] = []
-        for match in candidates {
-            guard !dateRanges.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }),
-                  !isAdjacentToDateSeparator(match.range, in: text) else {
-                continue
-            }
-
-            let contextStart = max(0, match.range.location - 48)
-            let contextEnd = min(text.length, NSMaxRange(match.range) + 48)
-            let contextRange = NSRange(location: contextStart, length: contextEnd - contextStart)
-            let verificationDistance = nearestMatchDistance(
-                pattern: verificationPattern,
-                to: match.range,
-                in: body,
-                searchRange: contextRange
-            )
-            let financialDistance = nearestMatchDistance(
-                pattern: financialPattern,
-                to: match.range,
-                in: body,
-                searchRange: contextRange
-            )
-            let dateDistance = nearestMatchDistance(
-                pattern: dateContextPattern,
-                to: match.range,
-                in: body,
-                searchRange: contextRange
-            )
-            let hasVerificationContext = verificationDistance != nil
-            if let dateDistance, dateDistance <= 10 {
-                continue
-            }
-            if let financialDistance {
-                guard let verificationDistance, verificationDistance < financialDistance else {
-                    continue
-                }
-            }
-
-            valid.append((text.substring(with: match.range), hasVerificationContext))
-        }
-
-        let contextual = valid.filter { $0.hasVerificationContext }
-        if contextual.count == 1 {
-            return contextual[0].code
-        }
-        guard contextual.isEmpty, valid.count == 1 else { return nil }
-        return valid[0].code
-    }
-
-    private func regularExpressionMatches(pattern: String, in text: String) -> [NSTextCheckingResult] {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
-        return expression.matches(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    private func nearestMatchDistance(
-        pattern: String,
-        to target: NSRange,
-        in text: String,
-        searchRange: NSRange
-    ) -> Int? {
-        regularExpressionMatches(pattern: pattern, in: text)
-            .filter { NSIntersectionRange($0.range, searchRange).length > 0 }
-            .map { match in
-                if NSMaxRange(match.range) < target.location {
-                    return target.location - NSMaxRange(match.range)
-                }
-                if NSMaxRange(target) < match.range.location {
-                    return match.range.location - NSMaxRange(target)
-                }
-                return 0
-            }
-            .min()
-    }
-
-    private func isAdjacentToDateSeparator(_ range: NSRange, in text: NSString) -> Bool {
-        let separators: Set<String> = ["-", "/", "."]
-        if range.location > 1,
-           separators.contains(text.substring(with: NSRange(location: range.location - 1, length: 1))),
-           isASCIIDigit(text.character(at: range.location - 2)) {
-            return true
-        }
-        let end = NSMaxRange(range)
-        if end + 1 < text.length,
-           separators.contains(text.substring(with: NSRange(location: end, length: 1))),
-           isASCIIDigit(text.character(at: end + 1)) {
-            return true
-        }
-        return false
-    }
-
-    private func isASCIIDigit(_ character: unichar) -> Bool {
-        (48...57).contains(character)
+        SmsOtpExtractor.extract(from: body)
     }
 
     @discardableResult
@@ -443,7 +392,7 @@ final class AppModel: ObservableObject {
         let index = smsItems.firstIndex {
             $0.id == item.id
                 || ($0.sender == item.sender
-                    && abs($0.timestamp.timeIntervalSince(item.timestamp)) < 1
+                    && abs($0.timestamp.timeIntervalSince(item.timestamp)) < 2
                     && $0.body == item.body)
         }
         if let index {
@@ -510,11 +459,14 @@ final class AppModel: ObservableObject {
                 recordOutgoingCall(callId: state.callId, number: number)
             }
         case .ended:
-            if lastCallState?.callId == state.callId, lastCallState?.state == .ringing,
+            if lastCallState?.callId == state.callId,
+               lastCallState?.state == .ringing,
+               !locallyAnsweredCallIds.contains(state.callId),
                let index = recentCalls.firstIndex(where: { $0.callId == state.callId }) {
                 recentCalls[index].missed = true
                 saveCallHistory()
             }
+            locallyAnsweredCallIds.remove(state.callId)
         case .idle:
             break
         }
@@ -522,7 +474,7 @@ final class AppModel: ObservableObject {
     }
 
     private func recordOutgoingCall(callId: String, number: String) {
-        let sim = gateway.hostStatus?.sims.first { $0.slotIndex == selectedSimSlot - 1 }
+        let sim = gateway.hostStatus?.sims.first { $0.slotIndex == selectedSimSlot }
         upsertRecentCall(
             callId: callId,
             number: number,
@@ -773,4 +725,156 @@ private func readCachedContacts() -> [CachedContact] {
 private func persistCachedContacts(_ contacts: [CachedContact]) throws {
     let data = try JSONEncoder().encode(contacts)
     try data.write(to: contactsCacheURL(), options: .atomic)
+}
+
+enum SmsOtpExtractor {
+    private static let candidateRegex = makeRegex(#"(?<![0-9])[0-9]{4,8}(?![0-9])"#)
+    private static let dateRegex = makeRegex(
+        #"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?!\d)"#
+    )
+    private static let verificationRegex = makeRegex(
+        #"(?i)\b(?:otp|verification|verify|code|passcode|pin|security|login|authentication|one[- ]time|2fa|mpin|tac)\b"#
+    )
+    private static let financialRegex = makeRegex(
+        #"(?i)\b(?:amount|amt|price|balance|bal|total|cost|payment|paid|refund|fee|due|rs\.?|pkr|usd|eur|gbp|dollars?|cents?)\b|[$€£¥]"#
+    )
+    private static let currencyOrAmountPrefixRegex = makeRegex(
+        #"(?i)(?:rs\.?|pkr|usd|eur|gbp|[$€£¥]|(?:amount|amt|balance|bal|total|fee|paid|payment)(?:\s+(?:is|of))?)\s*[:=]?\s*$"#
+    )
+    private static let dateContextRegex = makeRegex(
+        #"(?i)\b(?:date|dated|year|time|expires?|expiry|valid until|born)\b"#
+    )
+
+    private static func makeRegex(_ pattern: String) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: pattern)
+    }
+
+    static func extract(from body: String) -> String? {
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let candidateRegex else { return nil }
+        let text = body as NSString
+        let fullRange = NSRange(location: 0, length: text.length)
+        let candidates = candidateRegex.matches(in: body, range: fullRange)
+        let dateRanges = dateRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
+        let verificationMatches = verificationRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
+        let hasMessageVerificationContext = !verificationMatches.isEmpty
+        let financialMatches = financialRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
+        let dateContextMatches = dateContextRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
+
+        var valid: [(code: String, hasVerification: Bool, score: Int)] = []
+
+        for match in candidates {
+            let range = match.range
+            if dateRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }) { continue }
+            if isAdjacentToDateSeparator(range, in: text) { continue }
+
+            let sliceStart = max(0, range.location - 20)
+            let beforeSlice = text.substring(with: NSRange(location: sliceStart, length: range.location - sliceStart))
+            if let prefixRegex = currencyOrAmountPrefixRegex,
+               prefixRegex.firstMatch(
+                   in: beforeSlice,
+                   range: NSRange(location: 0, length: (beforeSlice as NSString).length)
+               ) != nil {
+                continue
+            }
+
+            let ctxStart = max(0, range.location - 64)
+            let ctxEnd = min(text.length, NSMaxRange(range) + 64)
+            let ctxRange = NSRange(location: ctxStart, length: ctxEnd - ctxStart)
+            let verDist = nearestDistance(in: verificationMatches, to: range, searchRange: ctxRange)
+            let finDist = nearestContextDistance(in: financialMatches, to: range, searchRange: ctxRange, text: text)
+            let dateDist = nearestContextDistance(in: dateContextMatches, to: range, searchRange: ctxRange, text: text)
+
+            if let dateDist, dateDist <= 10 { continue }
+            if let finDist, verDist.map({ finDist <= 10 && $0 > finDist }) ?? true { continue }
+
+            let code = text.substring(with: range)
+            let baseScore = verDist.map { 100 - $0 } ?? (hasMessageVerificationContext ? 20 : 0)
+            let lengthBonus = (5...6).contains(code.count) ? 10 : 0
+            valid.append((code, verDist != nil || hasMessageVerificationContext, baseScore + lengthBonus))
+        }
+
+        let contextual = valid.filter(\.hasVerification)
+        if let best = contextual.max(by: { $0.score < $1.score }) {
+            return best.code
+        }
+        if !financialMatches.isEmpty { return nil }
+        return valid.count == 1 ? valid[0].code : nil
+    }
+
+    private static func nearestDistance(
+        in matches: [NSRange],
+        to target: NSRange,
+        searchRange: NSRange
+    ) -> Int? {
+        matches
+            .filter { NSIntersectionRange($0, searchRange).length > 0 }
+            .map { distanceBetween($0, target) }
+            .min()
+    }
+
+    private static func nearestContextDistance(
+        in matches: [NSRange],
+        to target: NSRange,
+        searchRange: NSRange,
+        text: NSString
+    ) -> Int? {
+        matches
+            .filter { NSIntersectionRange($0, searchRange).length > 0 && !hasClauseOrDigitGap(text: text, first: $0, second: target) }
+            .map { distanceBetween($0, target) }
+            .min()
+    }
+
+    private static func distanceBetween(_ range: NSRange, _ target: NSRange) -> Int {
+        if NSMaxRange(range) < target.location {
+            return target.location - NSMaxRange(range)
+        }
+        if NSMaxRange(target) < range.location {
+            return range.location - NSMaxRange(target)
+        }
+        return 0
+    }
+
+    private static func hasClauseOrDigitGap(text: NSString, first: NSRange, second: NSRange) -> Bool {
+        let gapStart: Int
+        let gapEnd: Int
+        if NSMaxRange(first) < second.location {
+            gapStart = NSMaxRange(first)
+            gapEnd = second.location
+        } else if NSMaxRange(second) < first.location {
+            gapStart = NSMaxRange(second)
+            gapEnd = first.location
+        } else {
+            return false
+        }
+        guard gapStart < gapEnd else { return false }
+        for idx in gapStart..<gapEnd {
+            let ch = text.character(at: idx)
+            if (48...57).contains(ch)
+                || ch == 46 /* . */
+                || ch == 33 /* ! */
+                || ch == 63 /* ? */
+                || ch == 59 /* ; */
+                || ch == 10 /* \n */ {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isAdjacentToDateSeparator(_ range: NSRange, in text: NSString) -> Bool {
+        let separators: Set<unichar> = [45 /* - */, 47 /* / */, 46 /* . */]
+        if range.location > 1,
+           separators.contains(text.character(at: range.location - 1)),
+           (48...57).contains(text.character(at: range.location - 2)) {
+            return true
+        }
+        let end = NSMaxRange(range)
+        if end + 1 < text.length,
+           separators.contains(text.character(at: end)),
+           (48...57).contains(text.character(at: end + 1)) {
+            return true
+        }
+        return false
+    }
 }
