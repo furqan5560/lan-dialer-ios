@@ -31,7 +31,7 @@ struct ContactsView: View {
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .searchable(text: $searchText, prompt: "Search contacts")
-            .onAppear(perform: model.requestContactsAccess)
+            .onAppear(perform: model.loadContactsIfNeededOnTabAppear)
             .task(id: searchText) {
                 do {
                     try await Task.sleep(for: .milliseconds(250))

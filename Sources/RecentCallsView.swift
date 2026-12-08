@@ -21,9 +21,9 @@ struct RecentCallsView: View {
                                 .frame(width: 34, height: 34)
                                 .background(.ultraThinMaterial, in: Circle())
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(call.displayName ?? call.number)
+                                Text(call.displayName ?? (call.number.isEmpty ? "Unknown caller" : call.number))
                                     .font(.headline)
-                                if call.displayName != nil {
+                                if call.displayName != nil && !call.number.isEmpty {
                                     Text(call.number)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
@@ -39,14 +39,14 @@ struct RecentCallsView: View {
                             }
                             Spacer(minLength: 4)
                             Button {
-                                model.placeCall(number: call.number)
+                                model.placeCall(number: call.number, simSlot: call.simSlot)
                             } label: {
                                 Image(systemName: "phone.fill")
                                     .frame(width: 42, height: 42)
                                     .foregroundStyle(.green)
                             }
                             .buttonStyle(GlassButtonStyle(cornerRadius: 21))
-                            .disabled(gateway.phase != .connected)
+                            .disabled(gateway.phase != .connected || call.number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityLabel("Call \(call.number)")
                         }
                         .padding(.vertical, 4)

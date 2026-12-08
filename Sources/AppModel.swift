@@ -68,6 +68,10 @@ final class AppModel: ObservableObject {
     private let ringtonePlayer = RingtonePlayer()
     private var ringtoneSuppressedCallId: String?
     private var locallyAnsweredCallIds: Set<String> = []
+    private var dialRequestInFlight = false
+    private var dialResetTask: Task<Void, Never>?
+    private var hasAttemptedContactsLoad = false
+    private var contactLookupEntries: [(digits: String, name: String)] = []
     private var lastCallState: CallState?
     private var contactsLoadGeneration = 0
     private var contactsRequestInProgress = false
@@ -83,6 +87,7 @@ final class AppModel: ObservableObject {
         ) ?? .classic
         if contactsStatusAllowsReading(contactsPermission) {
             contacts = readCachedContacts()
+            rebuildContactLookupIndex()
         }
         gateway.selectSim(slot: selectedSimSlot)
         if let savedHistory = UserDefaults.standard.data(forKey: callHistoryKey) {
@@ -120,11 +125,18 @@ final class AppModel: ObservableObject {
         isOnDirectHotspot = gateway.isOnDirectHotspot
         gateway.onCallStateChanged = { [weak self] call in
             guard let self else { return }
+            if call != nil {
+                self.dialRequestInFlight = false
+                self.dialResetTask?.cancel()
+                self.dialResetTask = nil
+            }
             self.recordCallState(call)
             let ringTarget = self.gateway.ringStatus?.ringTarget ?? self.gateway.incomingCall?.ringTarget
+            let callKitOwnsIncoming = self.gateway.callKitManager.activeCallUUID != nil
             if let call,
                call.state == .ringing,
                ringTarget == "client",
+               !callKitOwnsIncoming,
                self.gateway.incomingCall?.callId == call.callId {
                 guard self.ringtoneSuppressedCallId != call.callId else { return }
                 self.ringtoneSuppressedCallId = nil
@@ -140,7 +152,9 @@ final class AppModel: ObservableObject {
         }
         gateway.onRingStatusChanged = { [weak self] status in
             guard let self else { return }
+            let callKitOwnsIncoming = self.gateway.callKitManager.activeCallUUID != nil
             if status.ringTarget == "client" && status.state == "ringing"
+                && !callKitOwnsIncoming
                 && self.ringtoneSuppressedCallId != status.callId {
                 self.ringtonePlayer.play(self.selectedRingtone)
             } else {
@@ -162,6 +176,12 @@ final class AppModel: ObservableObject {
             self?.ringtoneSuppressedCallId = callId
             let managedByCallKit = self?.gateway.callKitManager.activeCallUUID != nil
             self?.ringtonePlayer.stop(deactivateSession: !managedByCallKit)
+        }
+        gateway.onCallUserDeclined = { [weak self] callId in
+            self?.locallyAnsweredCallIds.insert(callId)
+        }
+        gateway.onLocalNetworkChanged = { [weak self] in
+            self?.discovery.restart()
         }
         gateway.onMissedCallsReceived = { [weak self] calls in
             self?.mergeMissedCalls(calls)
@@ -255,21 +275,57 @@ final class AppModel: ObservableObject {
         gateway.selectSim(slot: slot)
     }
 
-    func placeCall(number: String? = nil) {
-        let number = number ?? dialedNumber
+    func placeCall(number: String? = nil, simSlot: Int? = nil) {
+        let number = (number ?? dialedNumber).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !number.isEmpty else { return }
         guard gateway.phase == .connected else {
             print("Cannot place a call while disconnected from the gateway")
             return
         }
+        if let state = gateway.callState?.state,
+           state == .dialing || state == .ringing || state == .active {
+            return
+        }
+        guard !dialRequestInFlight else { return }
+        dialRequestInFlight = true
+        dialResetTask?.cancel()
+        dialResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            self?.dialRequestInFlight = false
+        }
+        let targetSlot = (simSlot.map { (1...2).contains($0) ? $0 : selectedSimSlot }) ?? selectedSimSlot
+        if targetSlot != selectedSimSlot {
+            selectSimSlot(targetSlot)
+        }
         activeCallNumber = number
         let subscriptionId = gateway.hostStatus?.sims.first {
-            $0.slotIndex == selectedSimSlot
+            $0.slotIndex == targetSlot
         }?.subscriptionId
-        gateway.dial(number: number, simSlot: selectedSimSlot, subscriptionId: subscriptionId)
+        gateway.dial(number: number, simSlot: targetSlot, subscriptionId: subscriptionId)
+    }
+
+    func matchedContactName(for number: String) -> String? {
+        let digits = String(number.filter { $0.isASCII && $0.isNumber })
+        guard digits.count >= 3 else { return nil }
+        return contactLookupEntries.first { entry in
+            entry.digits == digits
+                || (digits.count >= 6 && entry.digits.hasSuffix(digits))
+                || (entry.digits.count >= 6 && digits.hasSuffix(entry.digits))
+        }?.name
+    }
+
+    func loadContactsIfNeededOnTabAppear() {
+        let currentPermission = CNContactStore.authorizationStatus(for: .contacts)
+        contactsPermission = currentPermission
+        guard !hasAttemptedContactsLoad || !contactsStatusAllowsReading(currentPermission) || contacts.isEmpty else {
+            return
+        }
+        requestContactsAccess()
     }
 
     func requestContactsAccess() {
+        hasAttemptedContactsLoad = true
         contactsError = nil
         contactsPermission = CNContactStore.authorizationStatus(for: .contacts)
         if contactsPermission == .notDetermined {
@@ -576,6 +632,7 @@ final class AppModel: ObservableObject {
                 }
                 self.contactsError = nil
                 self.contactsPermission = currentPermission
+                self.rebuildContactLookupIndex()
                 _ = Task.detached(priority: .utility) {
                     do {
                         try persistCachedContacts(loadedContacts)
@@ -598,6 +655,20 @@ final class AppModel: ObservableObject {
                 print("Unable to load contacts: \(error)")
             }
         }
+    }
+
+    private func rebuildContactLookupIndex() {
+        var entries: [(digits: String, name: String)] = []
+        entries.reserveCapacity(contacts.count)
+        for contact in contacts {
+            for phone in contact.phoneNumbers {
+                let digits = String(phone.filter { $0.isASCII && $0.isNumber })
+                if !digits.isEmpty {
+                    entries.append((digits, contact.fullName))
+                }
+            }
+        }
+        contactLookupEntries = entries
     }
 }
 
@@ -729,6 +800,7 @@ private func persistCachedContacts(_ contacts: [CachedContact]) throws {
 
 enum SmsOtpExtractor {
     private static let candidateRegex = makeRegex(#"(?<![0-9])[0-9]{4,8}(?![0-9])"#)
+    private static let splitOtpRegex = makeRegex(#"(?<![0-9-])([0-9]{3})[- ]([0-9]{3})(?![0-9-])"#)
     private static let dateRegex = makeRegex(
         #"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?!\d)"#
     )
@@ -741,8 +813,11 @@ enum SmsOtpExtractor {
     private static let currencyOrAmountPrefixRegex = makeRegex(
         #"(?i)(?:rs\.?|pkr|usd|eur|gbp|[$€£¥]|(?:amount|amt|balance|bal|total|fee|paid|payment)(?:\s+(?:is|of))?)\s*[:=]?\s*$"#
     )
+    private static let nonOtpPrefixRegex = makeRegex(
+        #"(?i)(?:#|(?:order|ord|ref|reference|txn|transaction|id|ticket|invoice|inv|acct|account|card|ending|no\.?)\s*[:#=-]?\s*)$"#
+    )
     private static let dateContextRegex = makeRegex(
-        #"(?i)\b(?:date|dated|year|time|expires?|expiry|valid until|born)\b"#
+        #"(?i)\b(?:date|dated|year|born|dob)\b"#
     )
 
     private static func makeRegex(_ pattern: String) -> NSRegularExpression? {
@@ -761,20 +836,18 @@ enum SmsOtpExtractor {
         let financialMatches = financialRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
         let dateContextMatches = dateContextRegex?.matches(in: body, range: fullRange).map(\.range) ?? []
 
-        var valid: [(code: String, hasVerification: Bool, score: Int)] = []
+        var valid: [(code: String, hasVerification: Bool, score: Int, hasNonOtpPrefix: Bool)] = []
 
         for match in candidates {
             let range = match.range
             if dateRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }) { continue }
             if isAdjacentToDateSeparator(range, in: text) { continue }
 
-            let sliceStart = max(0, range.location - 20)
+            let sliceStart = max(0, range.location - 24)
             let beforeSlice = text.substring(with: NSRange(location: sliceStart, length: range.location - sliceStart))
+            let beforeSliceRange = NSRange(location: 0, length: (beforeSlice as NSString).length)
             if let prefixRegex = currencyOrAmountPrefixRegex,
-               prefixRegex.firstMatch(
-                   in: beforeSlice,
-                   range: NSRange(location: 0, length: (beforeSlice as NSString).length)
-               ) != nil {
+               prefixRegex.firstMatch(in: beforeSlice, range: beforeSliceRange) != nil {
                 continue
             }
 
@@ -788,18 +861,41 @@ enum SmsOtpExtractor {
             if let dateDist, dateDist <= 10 { continue }
             if let finDist, verDist.map({ finDist <= 10 && $0 > finDist }) ?? true { continue }
 
+            let hasNonOtpPrefix = nonOtpPrefixRegex?.firstMatch(in: beforeSlice, range: beforeSliceRange) != nil
             let code = text.substring(with: range)
             let baseScore = verDist.map { 100 - $0 } ?? (hasMessageVerificationContext ? 20 : 0)
             let lengthBonus = (5...6).contains(code.count) ? 10 : 0
-            valid.append((code, verDist != nil || hasMessageVerificationContext, baseScore + lengthBonus))
+            let prefixPenalty = hasNonOtpPrefix ? 80 : 0
+            valid.append((code, verDist != nil || hasMessageVerificationContext, baseScore + lengthBonus - prefixPenalty, hasNonOtpPrefix))
         }
 
         let contextual = valid.filter(\.hasVerification)
-        if let best = contextual.max(by: { $0.score < $1.score }) {
+        if let best = contextual.max(by: { $0.score < $1.score }),
+           !best.hasNonOtpPrefix || contextual.allSatisfy(\.hasNonOtpPrefix) {
             return best.code
         }
+        if hasMessageVerificationContext, let splitOtpRegex {
+            let splitMatches = splitOtpRegex.matches(in: body, range: fullRange)
+            var bestSplit: (code: String, score: Int)?
+            for match in splitMatches where match.numberOfRanges >= 3 {
+                let fullMatchRange = match.range
+                if dateRanges.contains(where: { NSIntersectionRange($0, fullMatchRange).length > 0 }) { continue }
+                let ctxStart = max(0, fullMatchRange.location - 64)
+                let ctxEnd = min(text.length, NSMaxRange(fullMatchRange) + 64)
+                let ctxRange = NSRange(location: ctxStart, length: ctxEnd - ctxStart)
+                if let verDist = nearestDistance(in: verificationMatches, to: fullMatchRange, searchRange: ctxRange) {
+                    let score = 100 - verDist
+                    let combined = text.substring(with: match.range(at: 1)) + text.substring(with: match.range(at: 2))
+                    if bestSplit == nil || score > bestSplit!.score {
+                        bestSplit = (combined, score)
+                    }
+                }
+            }
+            if let bestSplit { return bestSplit.code }
+        }
         if !financialMatches.isEmpty { return nil }
-        return valid.count == 1 ? valid[0].code : nil
+        let singleClean = valid.filter { !$0.hasNonOtpPrefix }
+        return singleClean.count == 1 && valid.count == 1 ? singleClean[0].code : nil
     }
 
     private static func nearestDistance(

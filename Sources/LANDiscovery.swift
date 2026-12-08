@@ -22,6 +22,15 @@ final class LANDiscovery: NSObject, ObservableObject {
         startBrowser()
     }
 
+    func restart() {
+        shouldRun = true
+        restartTask?.cancel()
+        restartTask = nil
+        teardownBrowserAndResolvers()
+        hosts.removeAll()
+        startBrowser()
+    }
+
     func stop() {
         shouldRun = false
         restartTask?.cancel()
@@ -85,8 +94,8 @@ final class LANDiscovery: NSObject, ObservableObject {
 
     private func resolve(name: String, type: String, domain: String) {
         let key = "\(name).\(domain)"
-        guard !resolvingServices.contains(key),
-              !hosts.contains(where: { "\($0.name).\($0.domain)" == key && isNumericIPv4($0.host) }) else {
+        guard !resolvingServices.contains(key) else { return }
+        if hosts.contains(where: { "\($0.name).\($0.domain)" == key && isNumericIPv4($0.host) }) {
             return
         }
         resolvingServices.insert(key)

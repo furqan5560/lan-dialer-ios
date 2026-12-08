@@ -39,6 +39,9 @@ struct OtpListView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 16)
             }
+            .refreshable {
+                gateway.refreshRecentSms()
+            }
             .navigationTitle("OTPs")
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -65,9 +68,7 @@ struct OtpListView: View {
 
     @ViewBuilder
     private var privacyStatusCard: some View {
-        if model.isOtpHotspotRestricted
-            && !model.isOnDirectHotspot
-            && gateway.phase == .connected {
+        if model.isOtpHotspotRestricted && gateway.phase == .connected {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "wifi.exclamationmark")
                     .font(.title3.weight(.semibold))
@@ -190,7 +191,7 @@ struct OtpListView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(isExpanded ? nil : 3)
                         .fixedSize(horizontal: false, vertical: true)
-                    if item.body.count > 120 {
+                    if item.body.count > 120 || item.body.split(separator: "\n", omittingEmptySubsequences: false).count > 3 {
                         Button(isExpanded ? "Show less" : "Show full message") {
                             if isExpanded {
                                 expandedIDs.remove(item.id)

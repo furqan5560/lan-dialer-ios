@@ -3,7 +3,7 @@ import CallKit
 import Foundation
 
 @MainActor
-final class CallKitManager: NSObject, CXProviderDelegate {
+final class CallKitManager: NSObject, @preconcurrency CXProviderDelegate {
     private let provider: CXProvider
     private let controller = CXCallController()
 
@@ -25,7 +25,17 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         configuration.supportedHandleTypes = [.phoneNumber, .generic]
         provider = CXProvider(configuration: configuration)
         super.init()
-        provider.setDelegate(self, queue: nil)
+        provider.setDelegate(self, queue: .main)
+    }
+
+    func updateIncomingCall(uuid: UUID, handle: String, displayName: String?) {
+        guard activeCallUUID == uuid else { return }
+        let handleType: CXHandle.HandleType = handle.isEmpty ? .generic : .phoneNumber
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: handleType, value: handle.isEmpty ? "Unknown caller" : handle)
+        update.localizedCallerName = displayName
+        update.hasVideo = false
+        provider.reportCall(with: uuid, updated: update)
     }
 
     func reportIncomingCall(uuid: UUID, handle: String, displayName: String?) {

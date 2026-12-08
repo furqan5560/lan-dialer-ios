@@ -50,37 +50,65 @@ struct DialpadView: View {
             let verticalChrome: CGFloat = headerHeight + displayHeight + (compact ? 28 : 44)
             let maxKeyByHeight = (height - verticalChrome - 68) / 5.0
             let maxKeyByWidth = (width - 56 - 2 * 20) / 3.0
-            let keySize = max(52, min(82, min(maxKeyByHeight, maxKeyByWidth)))
+            let minKeySize: CGFloat = height < 500 ? 40 : 52
+            let keySize = max(minKeySize, min(82, min(maxKeyByHeight, maxKeyByWidth)))
             let columnSpacing = max(14, min(28, keySize * 0.28))
-            let rowSpacing = max(10, min(18, keySize * 0.20))
+            let rowSpacing = max(8, min(18, keySize * 0.20))
 
-            VStack(spacing: 0) {
-                topStatusStrip(compact: compact)
-                    .padding(.top, compact ? 4 : 8)
+            if height < 500 {
+                ScrollView(showsIndicators: false) {
+                    dialpadColumn(
+                        compact: true,
+                        keySize: keySize,
+                        columnSpacing: columnSpacing,
+                        rowSpacing: rowSpacing
+                    )
+                    .frame(minHeight: height)
+                }
+                .background(Color(.systemBackground).ignoresSafeArea())
+            } else {
+                dialpadColumn(
+                    compact: compact,
+                    keySize: keySize,
+                    columnSpacing: columnSpacing,
+                    rowSpacing: rowSpacing
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground).ignoresSafeArea())
+            }
+        }
+    }
 
-                Spacer(minLength: compact ? 4 : 12)
+    private func dialpadColumn(
+        compact: Bool,
+        keySize: CGFloat,
+        columnSpacing: CGFloat,
+        rowSpacing: CGFloat
+    ) -> some View {
+        VStack(spacing: 0) {
+            topStatusStrip(compact: compact)
+                .padding(.top, compact ? 4 : 8)
 
-                numberDisplay(compact: compact)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, compact ? 10 : 18)
+            Spacer(minLength: compact ? 4 : 12)
 
-                VStack(spacing: rowSpacing) {
-                    ForEach(rows.indices, id: \.self) { rowIndex in
-                        HStack(spacing: columnSpacing) {
-                            ForEach(rows[rowIndex]) { key in
-                                keypadButton(key, keySize: keySize)
-                            }
+            numberDisplay(compact: compact)
+                .padding(.horizontal, 24)
+                .padding(.bottom, compact ? 10 : 18)
+
+            VStack(spacing: rowSpacing) {
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    HStack(spacing: columnSpacing) {
+                        ForEach(rows[rowIndex]) { key in
+                            keypadButton(key, keySize: keySize)
                         }
                     }
-
-                    callActionRow(keySize: keySize, columnSpacing: columnSpacing)
-                        .padding(.top, compact ? 2 : 6)
                 }
 
-                Spacer(minLength: compact ? 8 : 18)
+                callActionRow(keySize: keySize, columnSpacing: columnSpacing)
+                    .padding(.top, compact ? 2 : 6)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemBackground).ignoresSafeArea())
+
+            Spacer(minLength: compact ? 8 : 18)
         }
     }
 
@@ -112,11 +140,13 @@ struct DialpadView: View {
                         Text(connectionStatusLabel)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
                         if let endpoint = gateway.endpoint {
                             Text("· \(endpoint)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
@@ -155,9 +185,10 @@ struct DialpadView: View {
 
     private var simMenuPill: some View {
         let sims = gateway.hostStatus?.sims ?? []
+        let slots = sims.isEmpty ? [1, 2] : sims.map(\.slotIndex)
         let activeSim = sims.first { $0.slotIndex == model.selectedSimSlot }
         return Menu {
-            ForEach(1...2, id: \.self) { slot in
+            ForEach(slots, id: \.self) { slot in
                 let sim = sims.first { $0.slotIndex == slot }
                 Button {
                     model.selectSimSlot(slot)
@@ -174,6 +205,7 @@ struct DialpadView: View {
                 Text(shortSimBadge(slot: model.selectedSimSlot, sim: activeSim))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -203,6 +235,10 @@ struct DialpadView: View {
         if let carrier, !carrier.isEmpty {
             return "SIM \(slot) · \(carrier)"
         }
+        let displayName = sim?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let displayName, !displayName.isEmpty, displayName != "SIM \(slot)" {
+            return "SIM \(slot) · \(displayName)"
+        }
         return "SIM \(slot)"
     }
 
@@ -224,14 +260,7 @@ struct DialpadView: View {
     }
 
     private var matchedContactName: String? {
-        let digits = String(model.dialedNumber.filter(\.isNumber))
-        guard digits.count >= 3 else { return nil }
-        return model.contacts.first { contact in
-            contact.phoneNumbers.contains { phone in
-                let contactDigits = String(phone.filter(\.isNumber))
-                return contactDigits == digits || (digits.count >= 6 && contactDigits.hasSuffix(digits))
-            }
-        }?.fullName
+        model.matchedContactName(for: model.dialedNumber)
     }
 
     private func keypadButton(_ key: DialpadKey, keySize: CGFloat) -> some View {
@@ -470,6 +499,14 @@ struct CallScreen: View {
             Text(call.state == .ringing ? "Incoming call" : call.state == .dialing ? "Calling" : "Call")
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(.secondary)
+            if let simLabel = incoming?.simLabel, !simLabel.isEmpty {
+                Text(simLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color(.secondarySystemFill), in: Capsule())
+            }
             Text(incoming?.displayName ?? incoming?.number ?? outgoingNumber ?? "Unknown caller")
                 .font(.largeTitle.weight(.medium))
                 .multilineTextAlignment(.center)

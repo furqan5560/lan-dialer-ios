@@ -37,6 +37,8 @@ final class GatewayClient: ObservableObject {
     var onRingStatusChanged: ((RingStatus) -> Void)?
     var onRingCancelled: ((CancelRing) -> Void)?
     var onCallActionRequested: ((String) -> Void)?
+    var onCallUserDeclined: ((String) -> Void)?
+    var onLocalNetworkChanged: (() -> Void)?
     var onMissedCallsReceived: (([MissedCallRecord]) -> Void)?
 
     let callKitManager = CallKitManager()
@@ -74,6 +76,7 @@ final class GatewayClient: ObservableObject {
     private var connectionTimeoutTask: Task<Void, Never>?
     private var stableConnectionTask: Task<Void, Never>?
     private var pathDebounceTask: Task<Void, Never>?
+    private var pingVerificationTask: Task<Void, Never>?
     private var generation = 0
     private var reconnectAttempt = 0
     private var hasOpenedSocket = false
@@ -251,6 +254,11 @@ final class GatewayClient: ObservableObject {
 
     private func rejectOverLAN(callId: String) {
         onCallActionRequested?(callId)
+        onCallUserDeclined?(callId)
+        guard socket != nil, hasOpenedSocket else {
+            clearCallState()
+            return
+        }
         send(Reject(callId: callId), type: "reject")
     }
 
@@ -266,6 +274,10 @@ final class GatewayClient: ObservableObject {
 
     private func hangupOverLAN(callId: String) {
         onCallActionRequested?(callId)
+        guard socket != nil, hasOpenedSocket else {
+            clearCallState()
+            return
+        }
         send(Hangup(callId: callId), type: "hangup")
     }
 
@@ -300,11 +312,19 @@ final class GatewayClient: ObservableObject {
             scheduleReconnect()
             return
         }
-        var components = URLComponents()
-        components.scheme = "ws"
-        components.host = targetHost
-        components.port = targetPort
-        guard let url = components.url else {
+        let resolvedUrl: URL?
+        if targetHost.contains(":") {
+            let bare = targetHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let encoded = bare.contains("%25") ? bare : bare.replacingOccurrences(of: "%", with: "%25")
+            resolvedUrl = URL(string: "ws://[\(encoded)]:\(targetPort)")
+        } else {
+            var components = URLComponents()
+            components.scheme = "ws"
+            components.host = targetHost
+            components.port = targetPort
+            resolvedUrl = components.url
+        }
+        guard let url = resolvedUrl else {
             scheduleReconnect()
             return
         }
@@ -594,8 +614,15 @@ final class GatewayClient: ObservableObject {
     }
 
     private func reportIncomingCallIfNeeded(_ call: IncomingCall) {
-        guard phase == .connected || hasOpenedSocket || hasReceivedSocketMessage,
-              callKitUUIDByCallId[call.callId] == nil else { return }
+        guard phase == .connected || hasOpenedSocket || hasReceivedSocketMessage else { return }
+        if let existingUUID = callKitUUIDByCallId[call.callId] {
+            callKitManager.updateIncomingCall(
+                uuid: existingUUID,
+                handle: call.number,
+                displayName: call.displayName
+            )
+            return
+        }
         let uuid = UUID()
         callKitUUIDByCallId[call.callId] = uuid
         callKitManager.reportIncomingCall(
@@ -724,11 +751,18 @@ final class GatewayClient: ObservableObject {
         networkAvailable = isAvailable
         lastLocalInterfaceSignature = localSignature
         lastLocalIPv4Signature = ipv4Signature
+        if becameAvailable || localInterfacesChanged {
+            onLocalNetworkChanged?()
+        }
         guard isAvailable, targetHost != nil else { return }
         if becameAvailable || (socket == nil && phase == .reconnecting) {
             reconnectImmediately()
-        } else if phase == .connected && localInterfacesChanged {
-            verifyOrReconnect()
+        } else if localInterfacesChanged {
+            if hasOpenedSocket && phase == .connected {
+                verifyOrReconnect()
+            } else {
+                reconnectImmediately()
+            }
         }
     }
 
@@ -764,6 +798,12 @@ final class GatewayClient: ObservableObject {
 
         var currentInterface = firstInterface
         while let interface = currentInterface?.pointee {
+            let flags = Int32(interface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+            guard isUp else {
+                currentInterface = interface.ifa_next
+                continue
+            }
             let name = String(cString: interface.ifa_name)
             if name == "bridge100"
                 || name.hasPrefix("ap")
@@ -774,7 +814,7 @@ final class GatewayClient: ObservableObject {
             }
             if let address = interface.ifa_addr,
                address.pointee.sa_family == sa_family_t(AF_INET) {
-                let ipv4Address = unsafeBitCast(address.pointee, to: sockaddr_in.self)
+                let ipv4Address = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                 let hostAddress = UInt32(bigEndian: ipv4Address.sin_addr.s_addr)
                 if Self.isHotspotIPv4(hostAddress) {
                     return true
@@ -828,24 +868,44 @@ final class GatewayClient: ObservableObject {
     private func verifyOrReconnect() {
         guard networkAvailable, targetHost != nil else { return }
         guard let socket, hasOpenedSocket else {
-            if socket == nil { reconnectImmediately() }
+            reconnectImmediately()
             return
         }
         guard phase == .connected else { return }
         let currentGeneration = generation
+        pingVerificationTask?.cancel()
+        pingVerificationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(3.5))
+                guard !Task.isCancelled, let self,
+                      self.generation == currentGeneration,
+                      self.socket === socket else { return }
+                print("WebSocket verification ping timed out after 3.5s")
+                self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+            } catch {
+                return
+            }
+        }
         socket.sendPing { [weak self] error in
-            guard let error else { return }
-            print("WebSocket verification failed: \(error)")
             Task { @MainActor [weak self] in
-                self?.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+                guard let self, self.generation == currentGeneration else { return }
+                self.pingVerificationTask?.cancel()
+                self.pingVerificationTask = nil
+                if let error {
+                    print("WebSocket verification failed: \(error)")
+                    self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
+                }
             }
         }
     }
 
     private func reconnectImmediately() {
         guard targetHost != nil else { return }
-        guard socket == nil else { return }
-        guard reconnectTask != nil || phase != .connecting else { return }
+        if socket != nil && hasOpenedSocket && phase == .connected {
+            return
+        }
+        pingVerificationTask?.cancel()
+        pingVerificationTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         phaseTransitionTask?.cancel()
@@ -854,6 +914,13 @@ final class GatewayClient: ObservableObject {
         connectionTimeoutTask = nil
         stableConnectionTask?.cancel()
         stableConnectionTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        let staleSocket = socket
+        socket = nil
+        staleSocket?.cancel(with: .goingAway, reason: nil)
         hasOpenedSocket = false
         hasReceivedSocketMessage = false
         setPhase(.reconnecting)

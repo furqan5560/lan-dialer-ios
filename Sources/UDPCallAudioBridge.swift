@@ -124,8 +124,9 @@ private final class PCM16FrameConverter {
     }
 }
 
-final class UDPCallAudioBridge {
+final class UDPCallAudioBridge: @unchecked Sendable {
     private static let maxBufferedDownlinkFrames = 10
+    private static let preRollDownlinkFrames = 2
 
     private let queue = DispatchQueue(label: "com.landialer.audio-bridge")
     private let playbackFormat = AVAudioFormat(
@@ -138,6 +139,7 @@ final class UDPCallAudioBridge {
     private var readSource: DispatchSourceRead?
     private var resolvedHostAddress: UDPPeerAddress?
     private var downlinkPeerAddress: UDPPeerAddress?
+    private var peerGeneration = 0
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var audioGeneration = 0
@@ -150,13 +152,87 @@ final class UDPCallAudioBridge {
     private var sequence: UInt32 = 0
     private var lastDownlinkSequence: UInt32?
     private var scheduledDownlinkBuffers = 0
+    private var hasPrimedDownlink = false
     private var rxPackets = 0
     private var txPackets = 0
     private var lastDiagnosticsPublishedAt: TimeInterval = -1
     private var lastPublishedStatus = ""
     private var audioStatus = "Audio idle"
+    private var notificationTokens: [NSObjectProtocol] = []
 
     var onDiagnostics: ((Int, Int, String) -> Void)?
+
+    init() {
+        let center = NotificationCenter.default
+        notificationTokens.append(
+            center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let self else { return }
+                let changedEngine = notification.object as? AVAudioEngine
+                self.queue.async {
+                    guard self.engine === changedEngine,
+                          self.callAudioRequested,
+                          !self.callKitAudioSessionManaged || self.callKitAudioSessionActive else { return }
+                    self.stopAudioOnQueue(deactivateSession: false)
+                    self.configureAndStartAudio()
+                }
+            }
+        )
+        notificationTokens.append(
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.callAudioRequested,
+                          !self.callKitAudioSessionManaged || self.callKitAudioSessionActive else { return }
+                    if let engine = self.engine, !engine.isRunning {
+                        self.stopAudioOnQueue(deactivateSession: false)
+                        self.configureAndStartAudio()
+                    }
+                }
+            }
+        )
+        notificationTokens.append(
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let self,
+                      let userInfo = notification.userInfo,
+                      let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                self.queue.async {
+                    switch type {
+                    case .began:
+                        self.stopAudioOnQueue(deactivateSession: false)
+                    case .ended:
+                        if options.contains(.shouldResume),
+                           self.callAudioRequested,
+                           !self.callKitAudioSessionManaged || self.callKitAudioSessionActive {
+                            self.configureAndStartAudio()
+                        }
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+        )
+    }
+
+    deinit {
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
 
     func startListener(onPortReady: @escaping (UInt16) -> Void) {
         queue.async {
@@ -226,49 +302,97 @@ final class UDPCallAudioBridge {
 
     func configurePeer(host: String, port: Int?) {
         queue.async {
-            let hostname = host.hasPrefix("[") && host.hasSuffix("]")
-                ? String(host.dropFirst().dropLast())
-                : host
-            var hints = addrinfo()
-            hints.ai_family = AF_UNSPEC
-            hints.ai_socktype = SOCK_DGRAM
-            hints.ai_protocol = IPPROTO_UDP
-            var results: UnsafeMutablePointer<addrinfo>?
-            let result = getaddrinfo(hostname, nil, &hints, &results)
-            guard result == 0, let firstResult = results else {
-                print("Unable to resolve UDP audio host '\(hostname)': \(String(cString: gai_strerror(result)))")
+            self.peerGeneration &+= 1
+            let currentGeneration = self.peerGeneration
+            let rawHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hostname = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+                ? String(rawHost.dropFirst().dropLast())
+                : rawHost
+
+            if let numericPeer = Self.parseNumericAddress(hostname) {
+                self.applyResolvedPeer(storage: numericPeer.storage, length: numericPeer.length, port: port)
                 return
             }
-            defer { freeaddrinfo(results) }
 
-            var chosenStorage: sockaddr_storage?
-            var chosenLength: socklen_t = 0
-            var current: UnsafeMutablePointer<addrinfo>? = firstResult
-            while let addressInfo = current?.pointee {
-                if (addressInfo.ai_family == AF_INET || addressInfo.ai_family == AF_INET6),
-                   addressInfo.ai_addrlen <= socklen_t(MemoryLayout<sockaddr_storage>.size) {
-                    var storage = sockaddr_storage()
-                    memcpy(&storage, addressInfo.ai_addr, Int(addressInfo.ai_addrlen))
-                    chosenStorage = storage
-                    chosenLength = socklen_t(addressInfo.ai_addrlen)
-                    if addressInfo.ai_family == AF_INET {
-                        break
-                    }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var hints = addrinfo()
+                hints.ai_family = AF_UNSPEC
+                hints.ai_socktype = SOCK_DGRAM
+                hints.ai_protocol = IPPROTO_UDP
+                var results: UnsafeMutablePointer<addrinfo>?
+                let result = getaddrinfo(hostname, nil, &hints, &results)
+                guard result == 0, let firstResult = results else {
+                    print("Unable to resolve UDP audio host '\(hostname)': \(String(cString: gai_strerror(result)))")
+                    return
                 }
-                current = addressInfo.ai_next
-            }
+                defer { freeaddrinfo(results) }
 
-            guard var storage = chosenStorage, chosenLength > 0 else {
-                print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
-                return
-            }
-            let peerAddress = UDPPeerAddress(storage: storage, length: chosenLength)
-            self.resolvedHostAddress = peerAddress
-            if let port, (1...65_535).contains(port) {
-                Self.assignPort(UInt16(port), to: &storage)
-                self.downlinkPeerAddress = UDPPeerAddress(storage: storage, length: chosenLength)
+                var chosenStorage: sockaddr_storage?
+                var chosenLength: socklen_t = 0
+                var current: UnsafeMutablePointer<addrinfo>? = firstResult
+                while let addressInfo = current?.pointee {
+                    if (addressInfo.ai_family == AF_INET || addressInfo.ai_family == AF_INET6),
+                       addressInfo.ai_addrlen <= socklen_t(MemoryLayout<sockaddr_storage>.size) {
+                        var storage = sockaddr_storage()
+                        memcpy(&storage, addressInfo.ai_addr, Int(addressInfo.ai_addrlen))
+                        chosenStorage = storage
+                        chosenLength = socklen_t(addressInfo.ai_addrlen)
+                        if addressInfo.ai_family == AF_INET {
+                            break
+                        }
+                    }
+                    current = addressInfo.ai_next
+                }
+
+                guard let storage = chosenStorage, chosenLength > 0 else {
+                    print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
+                    return
+                }
+                self?.queue.async {
+                    guard let self, self.peerGeneration == currentGeneration else { return }
+                    self.applyResolvedPeer(storage: storage, length: chosenLength, port: port)
+                }
             }
         }
+    }
+
+    private func applyResolvedPeer(storage initialStorage: sockaddr_storage, length: socklen_t, port: Int?) {
+        var storage = initialStorage
+        self.resolvedHostAddress = UDPPeerAddress(storage: storage, length: length)
+        if let port, (1...65_535).contains(port) {
+            Self.assignPort(UInt16(port), to: &storage)
+            self.downlinkPeerAddress = UDPPeerAddress(storage: storage, length: length)
+        }
+    }
+
+    private static func parseNumericAddress(_ host: String) -> UDPPeerAddress? {
+        var addr4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_addr = addr4
+            var storage = sockaddr_storage()
+            withUnsafeMutablePointer(to: &storage) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee = sin }
+            }
+            return UDPPeerAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+        if !host.contains("%") {
+            var addr6 = in6_addr()
+            if host.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+                var sin6 = sockaddr_in6()
+                sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                sin6.sin6_family = sa_family_t(AF_INET6)
+                sin6.sin6_addr = addr6
+                var storage = sockaddr_storage()
+                withUnsafeMutablePointer(to: &storage) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee = sin6 }
+                }
+                return UDPPeerAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        return nil
     }
 
     func setCallAudioActive(_ active: Bool) {
@@ -377,7 +501,7 @@ final class UDPCallAudioBridge {
         }
         senderAddress.sin6_scope_id = resolvedAddress.sin6_scope_id
         withUnsafeMutablePointer(to: &sender) { pointer in
-            memcpy(pointer, &senderAddress, MemoryLayout<sockaddr_in6>.size)
+            pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee = senderAddress }
         }
     }
 
@@ -405,9 +529,16 @@ final class UDPCallAudioBridge {
             self?.queue.async {
                 guard let self, self.audioGeneration == expectedGeneration else { return }
                 self.scheduledDownlinkBuffers = max(0, self.scheduledDownlinkBuffers - 1)
+                if self.scheduledDownlinkBuffers == 0 {
+                    self.hasPrimedDownlink = false
+                }
             }
         }
         if !player.isPlaying {
+            if !hasPrimedDownlink && scheduledDownlinkBuffers < Self.preRollDownlinkFrames {
+                return
+            }
+            hasPrimedDownlink = true
             player.play()
         }
     }
@@ -521,6 +652,7 @@ final class UDPCallAudioBridge {
             self.audioGeneration &+= 1
             self.lastDownlinkSequence = nil
             self.scheduledDownlinkBuffers = 0
+            self.hasPrimedDownlink = false
             self.engine = engine
             self.player = player
             audioStatus = "Audio active"
@@ -545,6 +677,7 @@ final class UDPCallAudioBridge {
         var teardownError: String?
         audioGeneration &+= 1
         scheduledDownlinkBuffers = 0
+        hasPrimedDownlink = false
         lastDownlinkSequence = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
