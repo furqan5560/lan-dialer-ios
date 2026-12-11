@@ -59,11 +59,14 @@ struct RecentCallsView: View {
             .toolbarBackground(.visible, for: .navigationBar)
         }
         .background {
-            LinearGradient(
-                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            ZStack {
+                Color(.systemBackground)
+                LinearGradient(
+                    colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
             .ignoresSafeArea(.container, edges: .top)
         }
     }

@@ -50,7 +50,7 @@ final class CallKitManager: NSObject, @preconcurrency CXProviderDelegate {
 
         provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
             guard let error else { return }
-            print("Unable to report incoming CallKit call: \(error)")
+            AppLog.error("Unable to report incoming CallKit call: \(error)")
             Task { @MainActor in
                 guard let self, self.activeCallUUID == uuid else { return }
                 self.onIncomingCallReportFailed?(uuid)
@@ -62,7 +62,7 @@ final class CallKitManager: NSObject, @preconcurrency CXProviderDelegate {
     func requestAnswer(for uuid: UUID, onFailure: @escaping () -> Void) {
         controller.request(CXTransaction(action: CXAnswerCallAction(call: uuid))) { error in
             guard let error else { return }
-            print("Unable to request CallKit answer: \(error)")
+            AppLog.error("Unable to request CallKit answer: \(error)")
             Task { @MainActor in onFailure() }
         }
     }
@@ -70,7 +70,7 @@ final class CallKitManager: NSObject, @preconcurrency CXProviderDelegate {
     func requestEnd(for uuid: UUID, onFailure: @escaping () -> Void) {
         controller.request(CXTransaction(action: CXEndCallAction(call: uuid))) { error in
             guard let error else { return }
-            print("Unable to request CallKit call end: \(error)")
+            AppLog.error("Unable to request CallKit call end: \(error)")
             Task { @MainActor in onFailure() }
         }
     }
@@ -108,7 +108,7 @@ final class CallKitManager: NSObject, @preconcurrency CXProviderDelegate {
             onAnswer?(action.callUUID)
             action.fulfill()
         } catch {
-            print("Unable to configure audio for CallKit answer: \(error)")
+            AppLog.error("Unable to configure audio for CallKit answer: \(error)")
             action.fail()
         }
     }

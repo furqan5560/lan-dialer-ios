@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
     let discovery = LANDiscovery()
     let notifications = NotificationRelay()
 
+    @Published private(set) var isAuthenticated = false
     @Published private(set) var smsItems: [SyncedSmsItem] = []
     @Published private(set) var isAppActive = true
     @Published private(set) var isOtpTabSelected = false
@@ -94,19 +95,7 @@ final class AppModel: ObservableObject {
             do {
                 recentCalls = try JSONDecoder().decode([RecentCallRecord].self, from: savedHistory)
             } catch {
-                print("Saved call history could not be decoded: \(error)")
-            }
-        }
-        if let savedSms = UserDefaults.standard.data(forKey: smsHistoryKey)
-            ?? UserDefaults.standard.data(forKey: legacyOtpHistoryKey) {
-            do {
-                smsItems = try JSONDecoder().decode([SyncedSmsItem].self, from: savedSms)
-                if UserDefaults.standard.data(forKey: smsHistoryKey) == nil {
-                    saveSmsHistory()
-                    UserDefaults.standard.removeObject(forKey: legacyOtpHistoryKey)
-                }
-            } catch {
-                print("Saved SMS history could not be decoded: \(error)")
+                AppLog.error("Saved call history could not be decoded: \(error)")
             }
         }
         gateway.onSmsReceived = { [weak self] item in
@@ -187,7 +176,7 @@ final class AppModel: ObservableObject {
             self?.mergeMissedCalls(calls)
         }
         discovery.onHostDiscovered = { [weak self] host in
-            guard let self else { return }
+            guard let self, self.isAuthenticated else { return }
             let trimmedManual = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmedManual.isEmpty else { return }
             if self.gateway.phase != .connected {
@@ -197,8 +186,46 @@ final class AppModel: ObservableObject {
             }
         }
         notifications.configure()
-        discovery.start()
+    }
 
+    func setAuthenticated(_ authenticated: Bool) {
+        guard isAuthenticated != authenticated else { return }
+        isAuthenticated = authenticated
+        if authenticated {
+            loadSavedSmsHistoryIfEmpty()
+            discovery.start()
+            connectToSavedOrManualHost()
+        } else {
+            dialRequestInFlight = false
+            dialResetTask?.cancel()
+            dialResetTask = nil
+            activeCallNumber = nil
+            dialedNumber = ""
+            dialedSelection = NSRange(location: 0, length: 0)
+            ringtoneSuppressedCallId = nil
+            ringtonePlayer.stop()
+            discovery.stop()
+            gateway.disconnect()
+            clearSmsHistory()
+        }
+    }
+
+    private func loadSavedSmsHistoryIfEmpty() {
+        guard smsItems.isEmpty,
+              let savedSms = UserDefaults.standard.data(forKey: smsHistoryKey)
+              ?? UserDefaults.standard.data(forKey: legacyOtpHistoryKey) else { return }
+        do {
+            smsItems = try JSONDecoder().decode([SyncedSmsItem].self, from: savedSms)
+            if UserDefaults.standard.data(forKey: smsHistoryKey) == nil {
+                saveSmsHistory()
+                UserDefaults.standard.removeObject(forKey: legacyOtpHistoryKey)
+            }
+        } catch {
+            AppLog.error("Saved SMS history could not be decoded: \(error)")
+        }
+    }
+
+    private func connectToSavedOrManualHost() {
         let trimmedManual = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedManual.isEmpty, let port = Int(manualPort), (1...65_535).contains(port) {
             gateway.connect(host: trimmedManual, port: port)
@@ -211,6 +238,7 @@ final class AppModel: ObservableObject {
     }
 
     func connectManually() {
+        guard isAuthenticated else { return }
         let trimmedHost = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedHost.isEmpty {
             UserDefaults.standard.removeObject(forKey: hostKey)
@@ -224,7 +252,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard let port = Int(manualPort), (1...65_535).contains(port) else {
-            print("Invalid WebSocket port: \(manualPort)")
+            AppLog.error("Invalid WebSocket port")
             return
         }
         UserDefaults.standard.set(trimmedHost, forKey: hostKey)
@@ -233,6 +261,7 @@ final class AppModel: ObservableObject {
     }
 
     func connect(to host: DiscoveredHost) {
+        guard isAuthenticated else { return }
         if gateway.endpoint == host.endpoint,
            gateway.phase == .connecting || gateway.phase == .connected || gateway.phase == .reconnecting {
             return
@@ -276,10 +305,11 @@ final class AppModel: ObservableObject {
     }
 
     func placeCall(number: String? = nil, simSlot: Int? = nil) {
+        guard isAuthenticated else { return }
         let number = (number ?? dialedNumber).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !number.isEmpty else { return }
         guard gateway.phase == .connected else {
-            print("Cannot place a call while disconnected from the gateway")
+            AppLog.debug("Cannot place a call while disconnected from the gateway")
             return
         }
         if let state = gateway.callState?.state,
@@ -346,7 +376,7 @@ final class AppModel: ObservableObject {
                         self.isLoadingContacts = false
                         if let error {
                             self.contactsError = error.localizedDescription
-                            print("Contacts permission request failed: \(error)")
+                            AppLog.error("Contacts permission request failed: \(error)")
                         }
                     }
                 }
@@ -473,7 +503,7 @@ final class AppModel: ObservableObject {
         do {
             UserDefaults.standard.set(try JSONEncoder().encode(smsItems), forKey: smsHistoryKey)
         } catch {
-            print("Unable to save SMS history: \(error)")
+            AppLog.error("Unable to save SMS history: \(error)")
         }
     }
 
@@ -592,7 +622,7 @@ final class AppModel: ObservableObject {
         do {
             UserDefaults.standard.set(try JSONEncoder().encode(recentCalls), forKey: callHistoryKey)
         } catch {
-            print("Unable to save call history: \(error)")
+            AppLog.error("Unable to save call history: \(error)")
         }
     }
 
@@ -637,7 +667,7 @@ final class AppModel: ObservableObject {
                     do {
                         try persistCachedContacts(loadedContacts)
                     } catch {
-                        print("Unable to cache contacts: \(error)")
+                        AppLog.error("Unable to cache contacts: \(error)")
                     }
                 }
             } catch is CancellationError {
@@ -652,7 +682,7 @@ final class AppModel: ObservableObject {
                     self.contacts = []
                 }
                 self.contactsError = error.localizedDescription
-                print("Unable to load contacts: \(error)")
+                AppLog.error("Unable to load contacts: \(error)")
             }
         }
     }
@@ -788,7 +818,7 @@ private func readCachedContacts() -> [CachedContact] {
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
         return []
     } catch {
-        print("Unable to read cached contacts: \(error)")
+        AppLog.error("Unable to read cached contacts: \(error)")
         return []
     }
 }

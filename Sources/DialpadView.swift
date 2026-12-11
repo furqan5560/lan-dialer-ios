@@ -47,8 +47,8 @@ struct DialpadView: View {
             let compact = height < 660
             let headerHeight: CGFloat = compact ? 58 : 70
             let displayHeight: CGFloat = compact ? 54 : 76
-            let verticalChrome: CGFloat = headerHeight + displayHeight + (compact ? 28 : 44)
-            let maxKeyByHeight = (height - verticalChrome - 68) / 5.0
+            let verticalChrome: CGFloat = headerHeight + displayHeight + (compact ? 34 : 52)
+            let maxKeyByHeight = (height - verticalChrome - 78) / 5.0
             let maxKeyByWidth = (width - 56 - 2 * 20) / 3.0
             let minKeySize: CGFloat = height < 500 ? 40 : 52
             let keySize = max(minKeySize, min(82, min(maxKeyByHeight, maxKeyByWidth)))
@@ -108,8 +108,9 @@ struct DialpadView: View {
                     .padding(.top, compact ? 2 : 6)
             }
 
-            Spacer(minLength: compact ? 8 : 18)
+            Spacer(minLength: compact ? 12 : 20)
         }
+        .padding(.bottom, compact ? 4 : 8)
     }
 
     private func topStatusStrip(compact: Bool) -> some View {
@@ -141,11 +142,13 @@ struct DialpadView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         if let endpoint = gateway.endpoint {
                             Text("· \(endpoint)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                                 .truncationMode(.middle)
                         }
                         Image(systemName: "chevron.down")
@@ -195,17 +198,17 @@ struct DialpadView: View {
                     UISelectionFeedbackGenerator().selectionChanged()
                 } label: {
                     Label(
-                        simLabel(slot: slot, sim: sim),
+                        simDisplayLabel(slot: slot, sim: sim),
                         systemImage: model.selectedSimSlot == slot ? "checkmark" : "simcard"
                     )
                 }
             }
         } label: {
             HStack(spacing: 5) {
-                Text(shortSimBadge(slot: model.selectedSimSlot, sim: activeSim))
+                Text(simDisplayLabel(slot: model.selectedSimSlot, sim: activeSim))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -218,19 +221,7 @@ struct DialpadView: View {
         .accessibilityLabel("Select SIM slot")
     }
 
-    private func shortSimBadge(slot: Int, sim: SimInfo?) -> String {
-        let carrier = sim?.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let carrier, !carrier.isEmpty {
-            return "SIM \(slot) · \(carrier)"
-        }
-        let displayName = sim?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let displayName, !displayName.isEmpty, displayName != "SIM \(slot)" {
-            return "SIM \(slot) · \(displayName)"
-        }
-        return "SIM \(slot)"
-    }
-
-    private func simLabel(slot: Int, sim: SimInfo?) -> String {
+    private func simDisplayLabel(slot: Int, sim: SimInfo?) -> String {
         let carrier = sim?.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
         if let carrier, !carrier.isEmpty {
             return "SIM \(slot) · \(carrier)"

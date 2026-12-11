@@ -28,6 +28,7 @@ struct ContactsView: View {
                 }
             }
             .navigationTitle("Contacts")
+            .background(Color(.systemBackground))
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .searchable(text: $searchText, prompt: "Search contacts")

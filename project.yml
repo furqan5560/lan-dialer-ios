@@ -2,15 +2,46 @@ name: LANDialer
 options:
   deploymentTarget:
     iOS: "16.0"
+packages:
+  Firebase:
+    url: https://github.com/firebase/firebase-ios-sdk
+    from: "12.0.0"
 settings:
   base:
     SWIFT_VERSION: "5.0"
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: -Onone
+      DEBUG_INFORMATION_FORMAT: dwarf
+      ENABLE_TESTABILITY: YES
+      STRIP_INSTALLED_PRODUCT: NO
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: all
+      STRIP_SWIFT_SYMBOLS: YES
+      COPY_PHASE_STRIP: YES
+      SEPARATE_STRIP: YES
+      DEAD_CODE_STRIPPING: YES
+      ENABLE_TESTABILITY: NO
+      ENABLE_NS_ASSERTIONS: NO
 targets:
   LANDialer:
     type: application
     platform: iOS
     sources:
-      - Sources
+      - path: Sources
+      - path: Resources
+        excludes:
+          - "*.md"
+          - ".gitkeep"
+    dependencies:
+      - package: Firebase
+        product: FirebaseCore
+      - package: Firebase
+        product: FirebaseAuth
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.landialer.ios

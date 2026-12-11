@@ -43,6 +43,7 @@ struct OtpListView: View {
                 gateway.refreshRecentSms()
             }
             .navigationTitle("OTPs")
+            .background(Color(.systemBackground))
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {

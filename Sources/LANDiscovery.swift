@@ -46,7 +46,7 @@ final class LANDiscovery: NSObject, ObservableObject {
         )
         browser.stateUpdateHandler = { [weak self] state in
             if case .failed(let error) = state {
-                print("Bonjour browser failed: \(error)")
+                AppLog.error("Bonjour browser failed: \(error)")
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.teardownBrowserAndResolvers()
@@ -164,7 +164,7 @@ extension LANDiscovery: NetServiceDelegate {
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        print("Bonjour service resolution failed: \(errorDict)")
+        AppLog.error("Bonjour service resolution failed: \(errorDict)")
         let key = "\(sender.name).\(sender.domain)"
         Task { @MainActor [weak self] in
             guard let self else { return }

@@ -108,7 +108,7 @@ private final class PCM16FrameConverter {
         }
         guard status != .error, conversionError == nil,
               let samples = outputBuffer.int16ChannelData?.pointee else {
-            if let conversionError { print("Audio conversion failed: \(conversionError)") }
+            if let conversionError { AppLog.error("Audio conversion failed: \(conversionError)") }
             return
         }
 
@@ -239,13 +239,13 @@ final class UDPCallAudioBridge: @unchecked Sendable {
             guard self.socketFD < 0 else { return }
             let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else {
-                print("Unable to create UDP audio socket: \(String(cString: strerror(errno)))")
+                AppLog.error("Unable to create UDP audio socket: \(String(cString: strerror(errno)))")
                 return
             }
 
             var ipv6Only: Int32 = 0
             guard setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &ipv6Only, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-                print("Unable to disable IPv6-only mode: \(String(cString: strerror(errno)))")
+                AppLog.error("Unable to disable IPv6-only mode: \(String(cString: strerror(errno)))")
                 Darwin.close(fd)
                 return
             }
@@ -261,7 +261,7 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                 }
             }
             guard bindResult == 0 else {
-                print("Unable to bind UDP audio socket: \(String(cString: strerror(errno)))")
+                AppLog.error("Unable to bind UDP audio socket: \(String(cString: strerror(errno)))")
                 Darwin.close(fd)
                 return
             }
@@ -274,14 +274,14 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                 }
             }
             guard nameResult == 0 else {
-                print("Unable to read UDP audio port: \(String(cString: strerror(errno)))")
+                AppLog.error("Unable to read UDP audio port: \(String(cString: strerror(errno)))")
                 Darwin.close(fd)
                 return
             }
 
             let port = UInt16(bigEndian: boundAddress.sin6_port)
             guard port > 0 else {
-                print("UDP audio socket bound to an invalid port")
+                AppLog.error("UDP audio socket bound to an invalid port")
                 Darwin.close(fd)
                 return
             }
@@ -322,7 +322,7 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                 var results: UnsafeMutablePointer<addrinfo>?
                 let result = getaddrinfo(hostname, nil, &hints, &results)
                 guard result == 0, let firstResult = results else {
-                    print("Unable to resolve UDP audio host '\(hostname)': \(String(cString: gai_strerror(result)))")
+                    AppLog.error("Unable to resolve UDP audio host: \(String(cString: gai_strerror(result)))")
                     return
                 }
                 defer { freeaddrinfo(results) }
@@ -345,7 +345,7 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                 }
 
                 guard let storage = chosenStorage, chosenLength > 0 else {
-                    print("No IPv4 or IPv6 UDP address found for '\(hostname)'")
+                    AppLog.error("No IPv4 or IPv6 UDP address found for audio host")
                     return
                 }
                 self?.queue.async {
@@ -465,7 +465,7 @@ final class UDPCallAudioBridge: @unchecked Sendable {
         }
         guard receivedCount >= 0 else {
             if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
-                print("UDP audio receive failed: \(String(cString: strerror(errno)))")
+                AppLog.error("UDP audio receive failed: \(String(cString: strerror(errno)))")
             }
             return
         }
@@ -664,12 +664,12 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                 do {
                     try session.setActive(false, options: .notifyOthersOnDeactivation)
                 } catch {
-                    print("Unable to deactivate audio session after startup failure: \(error)")
+                    AppLog.error("Unable to deactivate audio session after startup failure: \(error)")
                 }
             }
             audioStatus = error.localizedDescription
             publishDiagnostics(force: true)
-            print("Unable to start call audio: \(error)")
+            AppLog.error("Unable to start call audio: \(error)")
         }
     }
 
@@ -690,7 +690,7 @@ final class UDPCallAudioBridge: @unchecked Sendable {
                     try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 } catch {
                     teardownError = "Unable to deactivate audio session: \(error.localizedDescription)"
-                    print("Unable to deactivate call audio session: \(error)")
+                    AppLog.error("Unable to deactivate call audio session: \(error)")
                 }
             }
         }

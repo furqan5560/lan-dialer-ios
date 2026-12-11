@@ -56,7 +56,7 @@ final class GatewayClient: ObservableObject {
         onComplete: { [weak self] task, error in
             Task { @MainActor [weak self] in
                 if let error {
-                    print("WebSocket completed with error: \(error)")
+                    AppLog.error("WebSocket completed with error: \(error)")
                 }
                 self?.handleSocketTerminated(task)
             }
@@ -140,7 +140,7 @@ final class GatewayClient: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 guard port > 0 else {
-                    print("Ignoring invalid UDP audio port: \(port)")
+                    AppLog.error("Ignoring invalid UDP audio port: \(port)")
                     return
                 }
                 self.udpAudioPort = Int(port)
@@ -166,7 +166,7 @@ final class GatewayClient: ObservableObject {
         let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !cleanedHost.isEmpty, (1...65_535).contains(port) else {
-            print("Invalid gateway endpoint: \(cleanedHost):\(port)")
+            AppLog.error("Invalid gateway endpoint configuration")
             return
         }
 
@@ -196,6 +196,39 @@ final class GatewayClient: ObservableObject {
         openSocket()
     }
 
+    func disconnect() {
+        pingVerificationTask?.cancel()
+        pingVerificationTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        phaseTransitionTask?.cancel()
+        phaseTransitionTask = nil
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        stableConnectionTask?.cancel()
+        stableConnectionTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        generation += 1
+        let activeSocket = socket
+        socket = nil
+        activeSocket?.cancel(with: .goingAway, reason: nil)
+        hasOpenedSocket = false
+        hasReceivedSocketMessage = false
+        helloSocketGeneration = nil
+        announcedAudioPort = nil
+        targetHost = nil
+        endpoint = nil
+        hostStatus = nil
+        isOtpHotspotRestricted = false
+        reconnectAttempt = 0
+        clearCallState()
+        endBackgroundTask()
+        setPhase(.searching)
+    }
+
     func reconnect() {
         guard let targetHost else {
             setPhase(.searching)
@@ -215,7 +248,7 @@ final class GatewayClient: ObservableObject {
 
     func selectSim(slot: Int) {
         guard (1...2).contains(slot) else {
-            print("Ignoring invalid SIM slot: \(slot)")
+            AppLog.error("Ignoring invalid SIM slot: \(slot)")
             return
         }
         selectedSimSlot = slot
@@ -417,7 +450,7 @@ final class GatewayClient: ObservableObject {
 
     private func send<Payload: Encodable>(_ payload: Payload, type: String) {
         guard let socket, hasOpenedSocket else {
-            print("Cannot send gateway message '\(type)': WebSocket is not connected")
+            AppLog.debug("Cannot send gateway message '\(type)': WebSocket is not connected")
             return
         }
         do {
@@ -430,14 +463,14 @@ final class GatewayClient: ObservableObject {
             let currentGeneration = generation
             socket.send(.string(String(decoding: data, as: UTF8.self))) { [weak self] error in
                 if let error {
-                    print("WebSocket send failed: \(error)")
+                    AppLog.error("WebSocket send failed: \(error)")
                     Task { @MainActor [weak self] in
                         self?.scheduleReconnect(ifCurrentGeneration: currentGeneration)
                     }
                 }
             }
         } catch {
-            print("Unable to encode WebSocket message '\(type)': \(error)")
+            AppLog.error("Unable to encode WebSocket message '\(type)': \(error)")
         }
     }
 
@@ -464,7 +497,7 @@ final class GatewayClient: ObservableObject {
             }
         } catch {
             guard generation == self.generation, !Task.isCancelled else { return }
-            print("WebSocket receive failed: \(error)")
+            AppLog.error("WebSocket receive failed: \(error)")
             scheduleReconnect(ifCurrentGeneration: generation)
         }
     }
@@ -472,7 +505,7 @@ final class GatewayClient: ObservableObject {
     private func handle(_ data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = object["type"] as? String else {
-            print("Ignoring gateway message without a valid type")
+            AppLog.debug("Ignoring gateway message without a valid type")
             return
         }
 
@@ -541,10 +574,10 @@ final class GatewayClient: ObservableObject {
                 let reason = object["reason"] as? String
                 setOtpHotspotRestricted(reason == nil || reason == "hotspot_required")
             default:
-                print("Ignoring unknown gateway message type: \(type)")
+                AppLog.debug("Ignoring unknown gateway message type: \(type)")
             }
         } catch {
-            print("Ignoring malformed gateway message '\(type)': \(error)")
+            AppLog.error("Ignoring malformed gateway message '\(type)': \(error)")
         }
     }
 
@@ -665,14 +698,14 @@ final class GatewayClient: ObservableObject {
                 try await Task.sleep(for: .seconds(12))
                 guard !Task.isCancelled, generation == self.generation, self.socket === socket else { return }
                 if Date().timeIntervalSince(lastInboundAt) > 45 {
-                    print("WebSocket keep-alive timed out waiting for host frame")
+                    AppLog.debug("WebSocket keep-alive timed out waiting for host frame")
                     scheduleReconnect(ifCurrentGeneration: generation)
                     return
                 }
                 send(Ping(ts: Int64(Date().timeIntervalSince1970 * 1_000)), type: "ping")
                 socket.sendPing { [weak self] error in
                     guard let error else { return }
-                    print("WebSocket ping failed: \(error)")
+                    AppLog.error("WebSocket ping failed: \(error)")
                     Task { @MainActor [weak self] in
                         self?.scheduleReconnect(ifCurrentGeneration: generation)
                     }
@@ -714,7 +747,8 @@ final class GatewayClient: ObservableObject {
             }
         }
 
-        let delaySeconds = min(12, 1 << min(reconnectAttempt, 3))
+        let backoffDelays = [2, 4, 8, 15]
+        let delaySeconds = backoffDelays[min(reconnectAttempt, backoffDelays.count - 1)]
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
             do {
@@ -791,7 +825,7 @@ final class GatewayClient: ObservableObject {
 
         var firstInterface: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&firstInterface) == 0 else {
-            print("Unable to inspect network interfaces for hotspot status")
+            AppLog.error("Unable to inspect network interfaces for hotspot status")
             return false
         }
         defer { freeifaddrs(firstInterface) }
@@ -880,7 +914,7 @@ final class GatewayClient: ObservableObject {
                 guard !Task.isCancelled, let self,
                       self.generation == currentGeneration,
                       self.socket === socket else { return }
-                print("WebSocket verification ping timed out after 3.5s")
+                AppLog.debug("WebSocket verification ping timed out after 3.5s")
                 self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
             } catch {
                 return
@@ -892,7 +926,7 @@ final class GatewayClient: ObservableObject {
                 self.pingVerificationTask?.cancel()
                 self.pingVerificationTask = nil
                 if let error {
-                    print("WebSocket verification failed: \(error)")
+                    AppLog.error("WebSocket verification failed: \(error)")
                     self.scheduleReconnect(ifCurrentGeneration: currentGeneration)
                 }
             }
@@ -940,7 +974,7 @@ final class GatewayClient: ObservableObject {
             }
         }
         if backgroundTaskID == .invalid {
-            print("Unable to begin a background task for the gateway connection")
+            AppLog.error("Unable to begin a background task for the gateway connection")
         }
     }
 

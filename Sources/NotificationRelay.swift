@@ -34,7 +34,7 @@ final class NotificationRelay: NSObject, ObservableObject {
             _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
             await refreshAuthorizationStatus()
         } catch {
-            print("Notification permission request failed: \(error)")
+            AppLog.error("Notification permission request failed: \(error)")
         }
     }
 
@@ -67,7 +67,7 @@ final class NotificationRelay: NSObject, ObservableObject {
             do {
                 try await center.add(request)
             } catch {
-                print("Unable to schedule OTP notification: \(error)")
+                AppLog.error("Unable to schedule OTP notification: \(error)")
             }
         }
     }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var auth: AuthManager
     @ObservedObject var gateway: GatewayClient
     @ObservedObject var discovery: LANDiscovery
     @ObservedObject var notifications: NotificationRelay
@@ -9,6 +10,13 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Account") {
+                    LabeledContent("Signed in", value: auth.currentEmail ?? "Active session")
+                    Button("Sign out", role: .destructive) {
+                        auth.signOut()
+                    }
+                }
+
                 Section("Discovered phones") {
                     if discovery.hosts.isEmpty {
                         Text("Searching for LANDialer hosts…")
@@ -70,11 +78,14 @@ struct SettingsView: View {
             .toolbarBackground(.visible, for: .navigationBar)
         }
         .background {
-            LinearGradient(
-                colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            ZStack {
+                Color(.systemBackground)
+                LinearGradient(
+                    colors: [Color(.systemBackground), Color.blue.opacity(0.055)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
             .ignoresSafeArea(.container, edges: .top)
         }
     }

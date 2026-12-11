@@ -5,6 +5,23 @@ struct Hello: Codable {
     var protocolVersion: Int
     var udpPort: Int?
 
+    private enum CodingKeys: String, CodingKey {
+        case deviceName, protocolVersion, udpPort
+    }
+
+    init(deviceName: String, protocolVersion: Int, udpPort: Int? = nil) {
+        self.deviceName = deviceName
+        self.protocolVersion = protocolVersion
+        self.udpPort = udpPort
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        deviceName = (try? container.decode(String.self, forKey: .deviceName)) ?? "LANDialer Host"
+        protocolVersion = (try? container.decode(Int.self, forKey: .protocolVersion)) ?? 1
+        udpPort = try? container.decodeIfPresent(Int.self, forKey: .udpPort)
+    }
+
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(deviceName, forKey: .deviceName)
@@ -25,6 +42,33 @@ struct SimInfo: Codable, Identifiable, Hashable {
     var isDefaultVoice: Bool
 
     var id: Int { slotIndex }
+
+    private enum CodingKeys: String, CodingKey {
+        case subscriptionId, slotIndex, displayName, carrierName, isDefaultVoice
+    }
+
+    init(
+        subscriptionId: Int,
+        slotIndex: Int,
+        displayName: String,
+        carrierName: String,
+        isDefaultVoice: Bool
+    ) {
+        self.subscriptionId = subscriptionId
+        self.slotIndex = slotIndex
+        self.displayName = displayName
+        self.carrierName = carrierName
+        self.isDefaultVoice = isDefaultVoice
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptionId = try container.decode(Int.self, forKey: .subscriptionId)
+        slotIndex = try container.decode(Int.self, forKey: .slotIndex)
+        displayName = (try? container.decode(String.self, forKey: .displayName)) ?? "SIM \(slotIndex)"
+        carrierName = (try? container.decode(String.self, forKey: .carrierName)) ?? ""
+        isDefaultVoice = (try? container.decode(Bool.self, forKey: .isDefaultVoice)) ?? false
+    }
 }
 
 struct HostStatus: Codable {
@@ -33,14 +77,67 @@ struct HostStatus: Codable {
     var signalLevel: Int
     var operatorName: String
     var sims: [SimInfo]
+
+    private enum CodingKeys: String, CodingKey {
+        case batteryPct, isCharging, signalLevel, operatorName, sims
+    }
+
+    init(
+        batteryPct: Int,
+        isCharging: Bool,
+        signalLevel: Int,
+        operatorName: String,
+        sims: [SimInfo]
+    ) {
+        self.batteryPct = batteryPct
+        self.isCharging = isCharging
+        self.signalLevel = signalLevel
+        self.operatorName = operatorName
+        self.sims = sims
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        batteryPct = (try? container.decode(Int.self, forKey: .batteryPct)) ?? 0
+        isCharging = (try? container.decode(Bool.self, forKey: .isCharging)) ?? false
+        signalLevel = (try? container.decode(Int.self, forKey: .signalLevel)) ?? 0
+        operatorName = (try? container.decode(String.self, forKey: .operatorName)) ?? ""
+        sims = (try? container.decode([SimInfo].self, forKey: .sims)) ?? []
+    }
 }
 
 struct Ping: Codable {
     var ts: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case ts
+    }
+
+    init(ts: Int64) {
+        self.ts = ts
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ts = (try? container.decode(Int64.self, forKey: .ts)) ?? 0
+    }
 }
 
 struct Pong: Codable {
     var ts: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case ts
+    }
+
+    init(ts: Int64) {
+        self.ts = ts
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ts = (try? container.decode(Int64.self, forKey: .ts)) ?? 0
+    }
 }
 
 enum CallPhase: String, Codable {
@@ -49,11 +146,31 @@ enum CallPhase: String, Codable {
     case dialing = "DIALING"
     case active = "ACTIVE"
     case ended = "ENDED"
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self).uppercased()
+        self = CallPhase(rawValue: raw) ?? .idle
+    }
 }
 
 struct CallState: Codable {
     var callId: String
     var state: CallPhase
+
+    private enum CodingKeys: String, CodingKey {
+        case callId, state
+    }
+
+    init(callId: String, state: CallPhase) {
+        self.callId = callId
+        self.state = state
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        callId = try container.decode(String.self, forKey: .callId)
+        state = (try? container.decode(CallPhase.self, forKey: .state)) ?? .idle
+    }
 }
 
 struct IncomingCall: Codable {
@@ -64,12 +181,62 @@ struct IncomingCall: Codable {
     var simLabel: String?
     var ringTarget: String
     var state: String
+
+    private enum CodingKeys: String, CodingKey {
+        case callId, number, displayName, simSlot, simLabel, ringTarget, state
+    }
+
+    init(
+        callId: String,
+        number: String,
+        displayName: String? = nil,
+        simSlot: Int? = nil,
+        simLabel: String? = nil,
+        ringTarget: String = "host",
+        state: String = "ringing"
+    ) {
+        self.callId = callId
+        self.number = number
+        self.displayName = displayName
+        self.simSlot = simSlot
+        self.simLabel = simLabel
+        self.ringTarget = ringTarget
+        self.state = state
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        callId = try container.decode(String.self, forKey: .callId)
+        number = (try? container.decode(String.self, forKey: .number)) ?? ""
+        displayName = try? container.decodeIfPresent(String.self, forKey: .displayName)
+        simSlot = try? container.decodeIfPresent(Int.self, forKey: .simSlot)
+        simLabel = try? container.decodeIfPresent(String.self, forKey: .simLabel)
+        ringTarget = (try? container.decode(String.self, forKey: .ringTarget)) ?? "host"
+        state = (try? container.decode(String.self, forKey: .state)) ?? "ringing"
+    }
 }
 
 struct RingStatus: Codable {
     var callId: String
     var ringTarget: String
     var state: String
+
+    private enum CodingKeys: String, CodingKey {
+        case callId, ringTarget, state
+    }
+
+    init(callId: String, ringTarget: String, state: String) {
+        self.callId = callId
+        self.ringTarget = ringTarget
+        self.state = state
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        callId = try container.decode(String.self, forKey: .callId)
+        ringTarget = (try? container.decode(String.self, forKey: .ringTarget)) ?? "host"
+        state = (try? container.decode(String.self, forKey: .state)) ?? "ringing"
+    }
 }
 
 struct MissedCallRecord: Codable, Identifiable {
@@ -79,6 +246,21 @@ struct MissedCallRecord: Codable, Identifiable {
     var timestampMs: Int64
     var simSlot: Int?
     var simLabel: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, number, displayName, timestampMs, simSlot, simLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        number = (try? container.decode(String.self, forKey: .number)) ?? ""
+        displayName = try? container.decodeIfPresent(String.self, forKey: .displayName)
+        timestampMs = (try? container.decode(Int64.self, forKey: .timestampMs))
+            ?? Int64(Date().timeIntervalSince1970 * 1_000)
+        simSlot = try? container.decodeIfPresent(Int.self, forKey: .simSlot)
+        simLabel = try? container.decodeIfPresent(String.self, forKey: .simLabel)
+    }
 }
 
 struct RecentCallRecord: Codable, Identifiable {
@@ -95,6 +277,15 @@ struct RecentCallRecord: Codable, Identifiable {
 
 struct MissedCallsSync: Codable {
     var calls: [MissedCallRecord]
+
+    private enum CodingKeys: String, CodingKey {
+        case calls
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        calls = (try? container.decode([MissedCallRecord].self, forKey: .calls)) ?? []
+    }
 }
 
 struct AckMissedCalls: Codable {
@@ -141,6 +332,21 @@ struct SetClientMute: Codable {
 struct CancelRing: Codable {
     var callId: String
     var reason: String
+
+    private enum CodingKeys: String, CodingKey {
+        case callId, reason
+    }
+
+    init(callId: String, reason: String) {
+        self.callId = callId
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        callId = try container.decode(String.self, forKey: .callId)
+        reason = (try? container.decode(String.self, forKey: .reason)) ?? "CANCELLED"
+    }
 }
 
 struct SyncedSmsItem: Codable, Identifiable, Equatable {

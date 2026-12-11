@@ -29,9 +29,9 @@ final class RingtonePlayer {
                     options: .notifyOthersOnDeactivation
                 )
             } catch {
-                print("Unable to deactivate failed ringtone session: \(error)")
+                AppLog.error("Unable to deactivate failed ringtone session: \(error)")
             }
-            print("Unable to play selected ringtone: \(error)")
+            AppLog.error("Unable to play selected ringtone: \(error)")
         }
     }
 
@@ -47,7 +47,7 @@ final class RingtonePlayer {
                 options: .notifyOthersOnDeactivation
             )
         } catch {
-            print("Unable to deactivate ringtone audio session: \(error)")
+            AppLog.error("Unable to deactivate ringtone audio session: \(error)")
         }
     }
 
