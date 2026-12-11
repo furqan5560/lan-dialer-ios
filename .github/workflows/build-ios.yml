@@ -13,12 +13,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Prepare optional Firebase plist
-        run: |
-          if [ -f GoogleService-Info.plist ] && [ ! -f Resources/GoogleService-Info.plist ]; then
-            cp GoogleService-Info.plist Resources/GoogleService-Info.plist
-          fi
-
       - name: Install XcodeGen
         run: brew install xcodegen
 
